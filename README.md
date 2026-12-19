@@ -4,6 +4,7 @@ A stateless OpenID Connect provider: people sign in with Google (or any OIDC
 provider), and a config file says who gets in and which groups they're in.
 
 - **Stateless:** no database, no volumes, no Redis.
+- **Highly available:** run several replicas; any of them serves any request.
 - **No local users:** no passwords, no sign-up, no reset flows.
 - **One list for every app:** OIDC apps (Grafana, Gitea, Argo CD, kubectl) get a
   `groups` claim; everything else sits behind Traefik `forwardAuth`.
