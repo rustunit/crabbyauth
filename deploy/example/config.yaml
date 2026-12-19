@@ -1,0 +1,51 @@
+issuer: https://id.example.com
+
+session:
+  # Parent domain, so forward-auth sees the session on sibling hosts.
+  cookie_domain: example.com
+  ttl: 12h
+
+tokens:
+  code_ttl: 60s
+  access_ttl: 10m
+  refresh_ttl: 7d   # absolute, counted from sign-in
+
+keys:
+  signing_key_files: [/etc/crabbyauth/keys/signing.pem]   # first signs; add the old one here when rotating
+  secret_key_file: /etc/crabbyauth/keys/secret
+
+upstreams:
+  - id: google
+    name: Google
+    issuer: https://accounts.google.com
+    client_id: 1234.apps.googleusercontent.com
+    client_secret: { file: /etc/crabbyauth/keys/google-client-secret }
+
+clients:
+  - id: grafana
+    secret: { file: /etc/crabbyauth/keys/grafana-client-secret }
+    redirect_uris: [https://grafana.example.com/login/generic_oauth]
+    allowed_groups: [ops, admins]
+    portal: { name: Grafana, url: "https://grafana.example.com/", description: Dashboards }
+  - id: kubectl          # public client: PKCE, no refresh tokens
+    redirect_uris: [http://localhost:8000]
+
+users:
+  - id: alice
+    email: alice@example.com
+    name: Alice
+    groups: [admins]
+    identities:
+      # Unknown users see their sub on the "not on the list" page; paste it here.
+      - { upstream: google, sub: "112233445566778899000" }
+  - id: bob
+    email: bob@example.org
+    groups: [ops]
+    identities:
+      # Before the first sign-in: verified email match. Pin to sub later (logged on sign-in).
+      - { upstream: google, email: bob@example.org }
+
+forward_auth:
+  - host: traefik.example.com
+    allowed_groups: [admins]
+    portal: { name: Traefik dashboard }

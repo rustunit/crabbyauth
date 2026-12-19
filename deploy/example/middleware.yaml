@@ -1,0 +1,11 @@
+# Reference from any Ingress with:
+#   traefik.ingress.kubernetes.io/router.middlewares: crabbyauth-crabbyauth@kubernetescrd
+# Traefik must not trust client-sent X-Forwarded-* (no forwardedHeaders.insecure).
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: crabbyauth
+spec:
+  forwardAuth:
+    address: http://crabbyauth.crabbyauth.svc.cluster.local:8080/forward-auth
+    authResponseHeaders: [X-Auth-User, X-Auth-Email, X-Auth-Groups]

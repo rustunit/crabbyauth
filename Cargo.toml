@@ -1,0 +1,24 @@
+[package]
+name = "crabbyauth"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1.0.105"
+axum = "0.8.9"
+axum-extra = { version = "0.12.6", features = ["cookie"] }
+base64 = "0.22"
+humantime-serde = "1.1.1"
+openidconnect = "4.1.0"
+p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"] }
+rand = "0.8"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml_ng = "0.10.0"
+sha2 = "0.10"
+subtle = "2.6.1"
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+url = "2.5.9"

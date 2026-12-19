@@ -1,0 +1,430 @@
+//! Browser-facing pages: sign-in, sign-out, the services page and Traefik forward-auth.
+
+use axum::{
+    extract::{Query, State as AxState},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use axum_extra::extract::cookie::CookieJar;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::{AppState, LOGIN_COOKIE, State, config::UserConfig, in_groups, keys::ct_eq, now};
+
+/// What we remember between sending the browser to the upstream and its return.
+#[derive(Serialize, Deserialize)]
+struct LoginState {
+    up: String,
+    csrf: String,
+    nonce: String,
+    pkce: String,
+    rd: String,
+}
+
+const LOGIN_TTL: u64 = 600;
+
+pub fn to_login(s: &AppState, back: &str) -> Response {
+    let mut url = Url::parse(&format!("{}/login", s.issuer)).expect("issuer");
+    url.query_pairs_mut().append_pair("rd", back);
+    Redirect::to(url.as_str()).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct LoginParams {
+    rd: Option<String>,
+    upstream: Option<String>,
+}
+
+pub async fn login(AxState(s): AxState<State>, jar: CookieJar, Query(p): Query<LoginParams>) -> Response {
+    let rd =
+        p.rd.as_deref()
+            .and_then(|rd| s.safe_redirect(rd))
+            .map(String::from)
+            .unwrap_or_else(|| format!("{}/", s.issuer));
+
+    let upstream = match (&p.upstream, s.upstreams.as_slice()) {
+        (Some(id), all) => all.iter().find(|u| &u.id == id),
+        (None, [only]) => Some(only),
+        (None, all) => {
+            let links: String = all
+                .iter()
+                .map(|u| {
+                    let mut url = Url::parse(&format!("{}/login", s.issuer)).expect("issuer");
+                    url.query_pairs_mut()
+                        .append_pair("upstream", &u.id)
+                        .append_pair("rd", &rd);
+                    format!(
+                        r#"<a class="button" href="{}">Sign in with {}</a>"#,
+                        esc(url.as_str()),
+                        esc(&u.name)
+                    )
+                })
+                .collect();
+            return page(StatusCode::OK, "Sign in", &links);
+        }
+    };
+    let Some(upstream) = upstream else {
+        return error_page(StatusCode::BAD_REQUEST, "Unknown provider", "");
+    };
+
+    let start = upstream.start();
+    let state = LoginState {
+        up: upstream.id.clone(),
+        csrf: start.csrf,
+        nonce: start.nonce,
+        pkce: start.pkce_verifier,
+        rd,
+    };
+    let sealed = s.sealer.seal("login", &state, now() + LOGIN_TTL);
+    let mut cookie = s.cookie(LOGIN_COOKIE.into(), sealed);
+    cookie.set_path("/callback");
+    cookie.unset_domain();
+    (jar.add(cookie), Redirect::to(start.url.as_str())).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CallbackParams {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+pub async fn callback(AxState(s): AxState<State>, jar: CookieJar, Query(p): Query<CallbackParams>) -> Response {
+    let login: Option<LoginState> = jar.get(LOGIN_COOKIE).and_then(|c| s.sealer.open("login", c.value()));
+    let Some(login) = login else {
+        return error_page(StatusCode::BAD_REQUEST, "Sign-in expired", "Please start again.");
+    };
+    if !p.state.as_deref().is_some_and(|st| ct_eq(st, &login.csrf)) {
+        return error_page(
+            StatusCode::BAD_REQUEST,
+            "Sign-in failed",
+            "State mismatch. Please start again.",
+        );
+    }
+    if let Some(error) = p.error {
+        return error_page(
+            StatusCode::BAD_REQUEST,
+            "Sign-in cancelled",
+            &format!("The provider said: {error}"),
+        );
+    }
+    let (Some(code), Some(upstream)) = (p.code, s.upstreams.iter().find(|u| u.id == login.up)) else {
+        return error_page(StatusCode::BAD_REQUEST, "Sign-in failed", "");
+    };
+
+    let identity = match upstream.finish(code, login.pkce, &login.nonce, &s.http).await {
+        Ok(identity) => identity,
+        Err(e) => {
+            tracing::warn!(upstream = %upstream.id, error = format!("{e:#}"), "upstream sign-in failed");
+            return error_page(
+                StatusCode::BAD_GATEWAY,
+                "Sign-in failed",
+                "The provider's answer didn't check out.",
+            );
+        }
+    };
+    let Some((user, by_email)) = s.user_by_identity(&upstream.id, &identity) else {
+        let email = identity.email.as_deref().unwrap_or("-");
+        tracing::warn!(upstream = %upstream.id, sub = %identity.sub, email, "denied: not on the list");
+        // Showing the sub lets an admin paste it straight into the config.
+        let body = format!(
+            "<p>You're not on the list.</p><p>Ask an admin to add this identity:</p>\
+             <pre>- upstream: {}\n  sub: \"{}\"</pre><p class=\"muted\">({})</p>",
+            esc(&upstream.id),
+            esc(&identity.sub),
+            esc(email),
+        );
+        return page(StatusCode::FORBIDDEN, "Access denied", &body);
+    };
+
+    if by_email {
+        // Log the sub so an admin can pin the entry to it.
+        tracing::info!(user = %user.id, upstream = %upstream.id, sub = %identity.sub, "signed in by email; pin with this sub");
+    } else {
+        tracing::info!(user = %user.id, upstream = %upstream.id, picture = identity.picture.is_some(), "signed in");
+    }
+    let jar = jar
+        .remove(login_cookie_removal(&s))
+        .add(s.session_cookie(user, identity.picture.clone()));
+    (jar, Redirect::to(&login.rd)).into_response()
+}
+
+fn login_cookie_removal(s: &AppState) -> axum_extra::extract::cookie::Cookie<'static> {
+    let mut cookie = s.cookie(LOGIN_COOKIE.into(), String::new());
+    cookie.set_path("/callback");
+    cookie.unset_domain();
+    cookie
+}
+
+#[derive(Deserialize)]
+pub struct LogoutParams {
+    post_logout_redirect_uri: Option<String>,
+    state: Option<String>,
+    rd: Option<String>,
+}
+
+pub async fn logout(AxState(s): AxState<State>, jar: CookieJar, Query(p): Query<LogoutParams>) -> Response {
+    let jar = jar.remove(s.clear_session_cookie());
+    let registered = p
+        .post_logout_redirect_uri
+        .filter(|uri| {
+            s.config
+                .clients
+                .iter()
+                .any(|c| c.post_logout_redirect_uris.contains(uri))
+        })
+        .and_then(|uri| Url::parse(&uri).ok())
+        .map(|mut url| {
+            if let Some(state) = &p.state {
+                url.query_pairs_mut().append_pair("state", state);
+            }
+            url
+        });
+    match registered.or_else(|| p.rd.as_deref().and_then(|rd| s.safe_redirect(rd))) {
+        Some(url) => (jar, Redirect::to(url.as_str())).into_response(),
+        None => (jar, page(StatusCode::OK, "Signed out", "<p>You're signed out.</p>")).into_response(),
+    }
+}
+
+/// Traefik forwardAuth. Traefik sets X-Forwarded-* itself (we don't trust client values there).
+pub async fn forward_auth(AxState(s): AxState<State>, jar: CookieJar, headers: HeaderMap) -> Response {
+    let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let Some(host) = h("x-forwarded-host").map(|h| h.split(':').next().unwrap_or(h)) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(rule) = s.config.forward_auth.iter().find(|r| r.host.eq_ignore_ascii_case(host)) else {
+        tracing::warn!(host, "forward-auth: no rule for host");
+        return error_page(StatusCode::FORBIDDEN, "No access", "This site isn't configured.");
+    };
+    let Some((user, _)) = s.session(&jar) else {
+        let proto = h("x-forwarded-proto").unwrap_or("https");
+        let uri = h("x-forwarded-uri").unwrap_or("/");
+        return to_login(&s, &format!("{proto}://{host}{uri}"));
+    };
+    if !in_groups(user, &rule.allowed_groups) {
+        tracing::warn!(user = %user.id, host, "forward-auth: denied");
+        return error_page(
+            StatusCode::FORBIDDEN,
+            "No access",
+            "You don't have access to this site.",
+        );
+    }
+    let mut res = StatusCode::OK.into_response();
+    let hdrs = res.headers_mut();
+    for (name, value) in [
+        ("x-auth-user", user.id.clone()),
+        ("x-auth-email", user.email.clone()),
+        ("x-auth-groups", user.groups.join(",")),
+    ] {
+        if let Ok(v) = HeaderValue::from_str(&value) {
+            hdrs.insert(name, v);
+        }
+    }
+    res
+}
+
+struct Service {
+    name: String,
+    url: String,
+    description: Option<String>,
+}
+
+/// Every service the user may open, from both forward-auth rules and OIDC clients.
+fn services_for(s: &AppState, user: &UserConfig) -> Vec<Service> {
+    let gated = s
+        .config
+        .forward_auth
+        .iter()
+        .filter(|r| in_groups(user, &r.allowed_groups))
+        .filter_map(|r| {
+            let p = r.portal.as_ref()?;
+            let url = p
+                .url
+                .as_ref()
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| format!("https://{}/", r.host));
+            Some(Service {
+                name: p.name.clone(),
+                url,
+                description: p.description.clone(),
+            })
+        });
+    let clients = s
+        .config
+        .clients
+        .iter()
+        .filter(|c| c.allowed_groups.as_ref().is_none_or(|g| in_groups(user, g)))
+        .filter_map(|c| {
+            let p = c.portal.as_ref()?;
+            Some(Service {
+                name: p.name.clone(),
+                url: p.url.as_ref()?.to_string(),
+                description: p.description.clone(),
+            })
+        });
+    let mut all: Vec<Service> = gated.chain(clients).collect();
+    all.sort_by_key(|x| x.name.to_lowercase());
+    all
+}
+
+pub async fn index(AxState(s): AxState<State>, jar: CookieJar) -> Response {
+    let Some((user, _)) = s.session(&jar) else {
+        return to_login(&s, &format!("{}/", s.issuer));
+    };
+    let name = user.name.as_deref().unwrap_or(&user.id);
+    let avatar = match s.session_picture(&jar) {
+        // no-referrer: Google's avatar host refuses some cross-site referrers.
+        Some(url) => format!(
+            r#"<img class="avatar" src="{}" alt="" referrerpolicy="no-referrer">"#,
+            esc(&url)
+        ),
+        None => {
+            let initial = name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_default();
+            format!(r#"<div class="avatar">{}</div>"#, esc(&initial))
+        }
+    };
+    let chips: String = user
+        .groups
+        .iter()
+        .map(|g| format!(r#"<span class="chip">{}</span>"#, esc(g)))
+        .collect();
+    let me = format!(
+        r#"<section class="card me">{}
+<div class="who"><div class="name">{}</div><div class="muted">{}</div><div class="chips">{}</div></div>
+<a class="btn" href="{}/logout">Sign out</a></section>"#,
+        avatar,
+        esc(name),
+        esc(&user.email),
+        chips,
+        esc(&s.issuer),
+    );
+
+    let services = services_for(&s, user);
+    let list = if services.is_empty() {
+        r#"<p class="muted">Nothing here yet. Ask an admin for access.</p>"#.to_string()
+    } else {
+        let cards: String = services
+            .iter()
+            .map(|x| {
+                let host = Url::parse(&x.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(String::from))
+                    .unwrap_or_default();
+                let desc = x
+                    .description
+                    .as_deref()
+                    .map(|d| format!(r#"<div class="muted">{}</div>"#, esc(d)))
+                    .unwrap_or_default();
+                format!(
+                    r#"<a class="card svc" href="{}"><div class="svc-name">{}</div>{}<div class="host">{}</div></a>"#,
+                    esc(&x.url),
+                    esc(&x.name),
+                    desc,
+                    esc(&host)
+                )
+            })
+            .collect();
+        format!(r#"<div class="grid">{cards}</div>"#)
+    };
+    render(
+        StatusCode::OK,
+        "Your services",
+        &format!("{me}<h2>Your services</h2>{list}"),
+    )
+}
+
+const ICON: &str = include_str!("../assets/icon.svg");
+
+/// Changes with the icon, so pages never show a cached old one.
+static ICON_URL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(ICON.as_bytes());
+    format!(
+        "/icon.svg?v={:02x}{:02x}{:02x}{:02x}",
+        hash[0], hash[1], hash[2], hash[3]
+    )
+});
+
+/// Also handy as the button icon in apps (e.g. Gitea's `--icon-url`).
+pub async fn icon() -> Response {
+    let mut res = ICON.into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/svg+xml"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
+    res
+}
+
+pub fn error_page(status: StatusCode, title: &str, msg: &str) -> Response {
+    page(status, title, &format!("<p>{}</p>", esc(msg)))
+}
+
+/// A titled card, for sign-in, errors and the like.
+fn page(status: StatusCode, title: &str, body: &str) -> Response {
+    render(
+        status,
+        title,
+        &format!(r#"<section class="card"><h1>{}</h1>{body}</section>"#, esc(title)),
+    )
+}
+
+const CSS: &str = r#"
+:root{--bg:#f6f5f4;--card:#fff;--fg:#1c1917;--muted:#78716c;--line:#e7e5e4;--accent:#e11d2a;--chip:#fde8e9}
+@media (prefers-color-scheme:dark){:root{--bg:#141110;--card:#1f1b19;--fg:#f5f5f4;--muted:#a8a29e;--line:#2f2a27;--chip:#3b1517}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,sans-serif}
+.top{display:flex;align-items:center;gap:.6rem;max-width:44rem;margin:0 auto;padding:1.5rem 1rem .5rem;font-weight:700;font-size:1.15rem}
+.top img{width:44px;height:44px}
+main{max-width:44rem;margin:0 auto;padding:1rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:1.25rem}
+h1{font-size:1.3rem;margin:0 0 .75rem}h2{font-size:1rem;color:var(--muted);font-weight:600;margin:2rem 0 .75rem;text-transform:uppercase;letter-spacing:.06em}
+.muted{color:var(--muted);font-size:.92rem}
+.me{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+.avatar{width:52px;height:52px;border-radius:50%;object-fit:cover;background:var(--accent);color:#fff;display:grid;place-items:center;font-weight:700;font-size:1.4rem;flex:none}
+.who{flex:1;min-width:12rem}.name{font-weight:700;font-size:1.1rem}
+.chips{display:flex;gap:.35rem;flex-wrap:wrap;margin-top:.35rem}
+.chip{background:var(--chip);color:var(--accent);border-radius:999px;padding:.05rem .6rem;font-size:.8rem;font-weight:600}
+.btn{display:inline-block;padding:.5rem 1rem;border:1px solid var(--line);border-radius:10px;color:inherit;text-decoration:none;font-weight:600}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.button{display:block;margin:.5rem 0;padding:.7rem 1rem;border:1px solid var(--line);border-radius:10px;text-decoration:none;color:inherit;font-weight:600}
+.button:hover{border-color:var(--accent)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(12rem,1fr));gap:.75rem}
+.svc{display:block;text-decoration:none;color:inherit;transition:border-color .15s,transform .15s}
+.svc:hover{border-color:var(--accent);transform:translateY(-2px)}
+.svc-name{font-weight:700;font-size:1.05rem}.host{color:var(--muted);font-size:.8rem;margin-top:.5rem;font-family:ui-monospace,monospace}
+pre{background:var(--bg);border:1px solid var(--line);padding:.75rem;border-radius:10px;overflow-x:auto}
+"#;
+
+fn render(status: StatusCode, title: &str, main: &str) -> Response {
+    let html = format!(
+        r#"<!doctype html><html lang="en" translate="no"><head><meta charset="utf-8"><meta name="google" content="notranslate"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} · crabbyauth</title><link rel="icon" href="{icon}"><style>{CSS}</style></head>
+<body><header class="top"><img src="{icon}" alt=""><span>crabbyauth</span></header><main>{main}</main></body></html>"#,
+        title = esc(title),
+        icon = *ICON_URL,
+    );
+    let mut res = (status, Html(html)).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Mostly names: browsers' language guess goes wrong (Brave said Portuguese).
+    h.insert(header::CONTENT_LANGUAGE, HeaderValue::from_static("en"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; img-src 'self' https:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        ),
+    );
+    res
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}

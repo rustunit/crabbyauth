@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1200" viewBox="50 -10 1200 1200" role="img" aria-labelledby="title" stroke-linejoin="round" stroke-linecap="round">
+<title id="title">CrabbyAuth — smiling red crab lifting a golden key</title>
+<defs>
+ <linearGradient id="red" x2="0" y2="1">
+ <stop stop-color="#ff3944"/><stop offset=".65" stop-color="#f91427"/><stop offset="1" stop-color="#d3071b"/>
+ </linearGradient>
+ <linearGradient id="shine" x2="0" y2="1">
+ <stop stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity=".12"/>
+ </linearGradient>
+ <linearGradient id="gold" x2="0" y2="1">
+ <stop stop-color="#ffed50"/><stop offset=".45" stop-color="#ffcf00"/><stop offset="1" stop-color="#ffac00"/>
+ </linearGradient>
+ <g id="legs" fill="url(#red)" stroke="#460407" stroke-width="14">
+ <path d="M365 764C213 674 122 860 163 898Q168 902 175 890Q236 800 353 829Z"/>
+ <path d="M354 843C245 835 164 954 216 1016Q222 1024 228 1009Q268 925 389 908Z"/>
+ <path d="M402 919C316 936 278 1042 324 1083Q334 1091 339 1074Q360 996 468 973Z"/>
+ <path fill="url(#shine)" stroke="none" d="M180 833Q214 754 273 758Q282 762 268 769Q218 790 180 833M223 940Q248 869 300 866Q309 870 295 877Q255 898 223 940M322 1016Q340 952 382 951Q388 955 377 962Q346 982 322 1016"/>
+ </g>
+ <g id="arm" stroke="#450306" stroke-width="14" fill="url(#red)">
+ <path d="M259 552Q251 661 372 726L435 681Q357 619 345 531Z"/>
+ <path d="M291 417Q232 492 260 583Q310 597 349 553Q348 493 377 450Z"/>
+ <path stroke="none" fill="url(#shine)" d="M270 551Q259 495 285 466Q300 459 290 485L278 549ZM290 610Q300 589 310 626L338 672Q300 648 290 610"/>
+ </g>
+ <g id="claw">
+ <path fill="url(#red)" stroke="#450306" stroke-width="14" d="M430 164C382 109 244 158 246 349C247 543 515 477 477 320Q463 267 445 292Q408 336 363 354Q337 241 430 164Z"/>
+ <path fill="#a30013" opacity=".55" d="M255 369C284 478 447 449 473 339C490 460 282 523 255 369Z"/>
+ <path fill="url(#shine)" d="M292 216Q331 151 390 157Q341 177 313 216ZM300 324Q290 362 312 391Q319 412 296 400Q262 373 288 330Z"/>
+ </g>
+ <g id="eye">
+ <circle r="70" fill="white" stroke="#400507" stroke-width="14"/>
+ <circle cx="10" r="46" fill="#300505"/>
+ <circle cx="22" cy="-19" r="16" fill="white"/>
+ <circle cx="36" cy="10" r="6" fill="white"/>
+ </g>
+</defs>
+<use href="#legs"/><use href="#legs" transform="translate(1250 0) scale(-1 1)"/>
+<use href="#arm"/><use href="#arm" transform="translate(1230 0) scale(-1 1)"/>
+<use href="#claw"/><use href="#claw" transform="translate(1200 0) scale(-1 1)"/>
+<path d="M513 540L542 650M750 540L718 650" stroke="#400507" stroke-width="76"/>
+<path d="M513 540L542 650M750 540L718 650" stroke="#fb202e" stroke-width="49"/>
+<use href="#eye" x="517" y="534"/><use href="#eye" transform="translate(752 534) scale(-1 1)"/>
+<g id="face">
+<path fill="url(#red)" stroke="#430408" stroke-width="14" d="M330 806C330 542 923 542 923 806C923 1080 330 1080 330 806Z"/>
+<path fill="#b90016" opacity=".68" d="M338 810C426 1047 828 1047 915 810C904 1070 348 1070 338 810Z"/>
+<path fill="#ff8065" d="M429 949C456 857 795 857 823 949C726 1021 524 1021 429 949Z"/>
+<path fill="url(#shine)" d="M377 742Q392 687 469 659Q487 657 464 678L391 747Q373 762 377 742M355 785Q363 748 374 758Q380 768 366 791Q355 799 355 785M564 633Q621 612 698 633Z"/>
+<path fill="none" stroke="#420307" stroke-width="15" d="M489 690Q523 634 559 687M704 687Q740 634 775 690"/>
+<path fill="#410308" stroke="#410308" stroke-width="14" d="M523 722Q630 766 736 722C716 909 548 909 523 722Z"/>
+<path fill="#ff527d" d="M550 793C566 756 695 756 710 793Q631 916 550 793Z"/>
+</g>
+<g id="key">
+<path fill="url(#gold)" stroke="#400800" stroke-width="14" fill-rule="evenodd" d="M898 218A170 170 0 1 1 898 306H244V365Q244 388 222 388H197Q174 388 174 365V319H151V389Q151 412 129 412H106Q84 412 84 390V301Q71 296 71 276V251Q71 218 105 218ZM1084 263A48 48 0 1 0 1040 263L1018 334Q1014 346 1028 346H1096Q1110 346 1106 334Z"/>
+<path fill="#d88500" d="M81 274Q87 281 110 281H908Q921 281 924 295C965 447 1184 438 1220 253C1230 445 971 489 905 304Q903 299 894 299H104Q81 299 81 274Z"/>
+<path fill="url(#shine)" d="M939 211Q975 118 1062 118Q1103 132 1070 139Q994 142 939 211M1130 131Q1197 155 1206 219Q1173 159 1130 131"/>
+<path stroke="#fff9cd" stroke-width="15" d="M103 244H916"/>
+<path fill="none" stroke="#ffe765" stroke-width="6" d="M98 307V388Q98 397 109 397H127M187 317V363Q187 374 199 374H221M1024 358H1098"/>
+</g>
+</svg>

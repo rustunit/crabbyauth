@@ -1,0 +1,472 @@
+//! End-to-end: a fake upstream provider, crabbyauth, and openidconnect as the relying party.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Form, Query, State},
+    response::{IntoResponse, Redirect},
+    routing::{get, post},
+};
+use crabbyauth::{AppState, config::Config, keys, now, router};
+use openidconnect::{
+    AuthorizationCode, ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge,
+    RedirectUrl, Scope, TokenResponse,
+    core::{CoreAuthenticationFlow, CoreClient, CoreJwsSigningAlgorithm, CoreProviderMetadata},
+    reqwest,
+};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use url::Url;
+
+struct Fake {
+    issuer: String,
+    signer: keys::Signer256,
+    /// The `sub` the fake provider signs in as next.
+    sub: Mutex<String>,
+    /// Its email, and whether the provider vouches for it.
+    email: Mutex<(String, bool)>,
+}
+
+async fn spawn(app: Router, listener: TcpListener) {
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+}
+
+async fn fake_upstream() -> Arc<Fake> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let fake = Arc::new(Fake {
+        issuer: issuer.clone(),
+        signer: keys::Signer256::from_pems(&[keys::generate_signing_pem()]).unwrap(),
+        sub: Mutex::new("alice-google-sub".into()),
+        email: Mutex::new(("alice@example.com".into(), true)),
+    });
+    let app = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(|State(f): State<Arc<Fake>>| async move {
+                let i = &f.issuer;
+                Json(json!({
+                    "issuer": i, "authorization_endpoint": format!("{i}/authorize"),
+                    "token_endpoint": format!("{i}/token"), "jwks_uri": format!("{i}/jwks"),
+                    "response_types_supported": ["code"], "subject_types_supported": ["public"],
+                    "id_token_signing_alg_values_supported": ["ES256"],
+                    "userinfo_endpoint": format!("{i}/userinfo"),
+                }))
+            }),
+        )
+        .route(
+            "/jwks",
+            get(|State(f): State<Arc<Fake>>| async move { Json(f.signer.jwks()) }),
+        )
+        .route(
+            "/authorize",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                // Consent is instant; the code carries the nonce back to /token.
+                let mut url = Url::parse(&q["redirect_uri"]).unwrap();
+                url.query_pairs_mut()
+                    .append_pair("code", &q["nonce"])
+                    .append_pair("state", &q["state"]);
+                Redirect::to(url.as_str())
+            }),
+        )
+        .route(
+            "/token",
+            post(
+                |State(f): State<Arc<Fake>>, Form(form): Form<HashMap<String, String>>| async move {
+                    assert!(form.contains_key("code_verifier"), "upstream PKCE missing");
+                    let (email, verified) = f.email.lock().unwrap().clone();
+                    let id = json!({
+                        "iss": f.issuer, "sub": *f.sub.lock().unwrap(), "aud": "crabby-at-fake",
+                        "iat": now(), "exp": now() + 300, "nonce": form["code"],
+                        "email": email, "email_verified": verified,
+                    });
+                    Json(json!({"access_token": "x", "token_type": "Bearer", "id_token": f.signer.sign("JWT", &id)}))
+                        .into_response()
+                },
+            ),
+        )
+        // Like Google: the picture is only in userinfo, not the id_token.
+        .route(
+            "/userinfo",
+            get(|State(f): State<Arc<Fake>>| async move {
+                Json(json!({"sub": *f.sub.lock().unwrap(), "picture": "https://example.test/avatar.png"}))
+            }),
+        )
+        .with_state(fake.clone());
+    spawn(app, listener).await;
+    fake
+}
+
+/// A browser-ish client: follows nothing, keeps cookies by name.
+struct Browser {
+    http: reqwest::Client,
+    cookies: HashMap<String, String>,
+}
+
+impl Browser {
+    fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        Self {
+            http,
+            cookies: HashMap::new(),
+        }
+    }
+
+    async fn get(&mut self, url: &str, headers: &[(&str, &str)]) -> reqwest::Response {
+        let mut req = self.http.get(url);
+        if !self.cookies.is_empty() {
+            let c: Vec<String> = self.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            req = req.header("cookie", c.join("; "));
+        }
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let res = req.send().await.unwrap();
+        for sc in res.headers().get_all("set-cookie") {
+            let (kv, _) = sc
+                .to_str()
+                .unwrap()
+                .split_once(';')
+                .unwrap_or((sc.to_str().unwrap(), ""));
+            let (k, v) = kv.split_once('=').unwrap();
+            if v.is_empty() {
+                self.cookies.remove(k);
+            } else {
+                self.cookies.insert(k.into(), v.into());
+            }
+        }
+        res
+    }
+
+    /// Follows redirects until `stop` matches the Location, returning that Location.
+    async fn follow_until(&mut self, mut url: String, stop: &str) -> String {
+        for _ in 0..10 {
+            let res = self.get(&url, &[]).await;
+            assert!(
+                res.status().is_redirection(),
+                "{url} gave {}: {}",
+                res.status(),
+                res.text().await.unwrap()
+            );
+            url = res.headers()["location"].to_str().unwrap().to_string();
+            if url.starts_with(stop) {
+                return url;
+            }
+        }
+        panic!("too many redirects");
+    }
+}
+
+async fn crabbyauth(upstream: &str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let dir = std::env::temp_dir().join(format!("crabbyauth-test-{}", keys::random_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("signing.pem"), keys::generate_signing_pem()).unwrap();
+    std::fs::write(dir.join("secret"), keys::generate_secret()).unwrap();
+    let yaml = format!(
+        r#"
+issuer: {issuer}
+keys:
+  signing_key_files: [{d}/signing.pem]
+  secret_key_file: {d}/secret
+upstreams:
+  - id: google
+    issuer: {upstream}
+    client_id: crabby-at-fake
+    client_secret: shh
+clients:
+  - id: grafana
+    secret: {{ env: TEST_GRAFANA_SECRET }}
+    redirect_uris: [http://127.0.0.1:9/login/generic_oauth]
+    allowed_groups: [ops]
+    portal: {{ name: Grafana, url: "https://grafana.example.test/" }}
+  - id: kubectl
+    redirect_uris: [http://localhost:8000]
+  - id: admin-only
+    secret: x
+    redirect_uris: [http://127.0.0.1:9/cb]
+    allowed_groups: [admins]
+    portal: {{ name: Secret Admin Tool, url: "https://admin.example.test/" }}
+users:
+  - id: alice
+    email: alice@example.com
+    name: Alice
+    groups: [ops]
+    identities:
+      - {{ upstream: google, sub: alice-google-sub }}
+  - id: bob
+    email: bob@example.org
+    groups: [ops]
+    identities:
+      - {{ upstream: google, email: Bob@Example.org }}
+forward_auth:
+  - host: trmnl.example.test
+    allowed_groups: [ops]
+    portal: {{ name: TRMNL editor }}
+  - host: traefik.example.test
+    allowed_groups: [admins]
+    portal: {{ name: Traefik }}
+"#,
+        d = dir.display()
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+    // SAFETY: set once before any reader runs; tests in this file share the value.
+    unsafe { std::env::set_var("TEST_GRAFANA_SECRET", "grafana-secret") };
+    let config = Config::load(&dir.join("config.yaml")).unwrap();
+    let state = AppState::new(config).await.unwrap();
+    spawn(router(state), listener).await;
+    issuer
+}
+
+#[tokio::test]
+async fn full_flow() {
+    let fake = fake_upstream().await;
+    let issuer = crabbyauth(&fake.issuer).await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Grafana as a real relying party: discovery, PKCE, ES256 id_token verification.
+    let meta = CoreProviderMetadata::discover_async(IssuerUrl::new(issuer.clone()).unwrap(), &http)
+        .await
+        .unwrap();
+    let rp = CoreClient::from_provider_metadata(
+        meta,
+        ClientId::new("grafana".into()),
+        Some(ClientSecret::new("grafana-secret".into())),
+    )
+    .set_redirect_uri(RedirectUrl::new("http://127.0.0.1:9/login/generic_oauth".into()).unwrap());
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let (auth_url, csrf, nonce) = rp
+        .authorize_url(
+            CoreAuthenticationFlow::AuthorizationCode,
+            CsrfToken::new_random,
+            Nonce::new_random,
+        )
+        .add_scope(Scope::new("groups".into()))
+        .set_pkce_challenge(challenge)
+        .url();
+
+    let mut browser = Browser::new();
+    let back = browser.follow_until(auth_url.to_string(), "http://127.0.0.1:9/").await;
+    let back = Url::parse(&back).unwrap();
+    let q: HashMap<_, _> = back.query_pairs().into_owned().collect();
+    assert_eq!(q["state"], *csrf.secret());
+    assert_eq!(q["iss"], issuer);
+    assert!(browser.cookies.contains_key("crabbyauth"), "no session cookie");
+
+    let verifier_secret = verifier.secret().clone();
+    let tokens = rp
+        .exchange_code(AuthorizationCode::new(q["code"].clone()))
+        .unwrap()
+        .set_pkce_verifier(verifier)
+        .request_async(&http)
+        .await
+        .unwrap();
+    let verifier_rp = rp
+        .id_token_verifier()
+        .set_allowed_algs([CoreJwsSigningAlgorithm::EcdsaP256Sha256]);
+    let claims = tokens.id_token().unwrap().claims(&verifier_rp, &nonce).unwrap();
+    assert_eq!(claims.subject().as_str(), "alice");
+    let raw_id: Value = jwt_payload(&tokens.id_token().unwrap().to_string());
+    assert_eq!(raw_id["groups"], json!(["ops"]));
+
+    // The same code a second time must fail.
+    let replay = http
+        .post(format!("{issuer}/token"))
+        .basic_auth("grafana", Some("grafana-secret"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", q["code"].as_str()),
+            ("redirect_uri", "http://127.0.0.1:9/login/generic_oauth"),
+            ("code_verifier", verifier_secret.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), 400);
+    assert_eq!(json(replay).await["error"], "invalid_grant");
+
+    // Refresh works for the confidential client.
+    let refresh = tokens
+        .refresh_token()
+        .expect("confidential client gets a refresh token");
+    let refreshed: Value = http
+        .post(format!("{issuer}/token"))
+        .basic_auth("grafana", Some("grafana-secret"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.secret().as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .map(|t| serde_json::from_str(&t).unwrap())
+        .unwrap();
+    assert!(refreshed["id_token"].is_string(), "{refreshed}");
+
+    // Wrong client secret is rejected.
+    let bad = http
+        .post(format!("{issuer}/token"))
+        .basic_auth("grafana", Some("nope"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.secret().as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 401);
+
+    // userinfo matches the id_token (Gitea compares sub).
+    let info: Value = http
+        .get(format!("{issuer}/userinfo"))
+        .bearer_auth(tokens.access_token().secret())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .map(|t| serde_json::from_str(&t).unwrap())
+        .unwrap();
+    assert_eq!(info["sub"], "alice");
+    assert_eq!(info["groups"], json!(["ops"]));
+
+    // Forward auth: allowed host, denied host, unknown host, no session.
+    let fa = format!("{issuer}/forward-auth");
+    let ok = browser
+        .get(
+            &fa,
+            &[("x-forwarded-host", "trmnl.example.test"), ("x-forwarded-uri", "/edit")],
+        )
+        .await;
+    assert_eq!(ok.status(), 200);
+    assert_eq!(ok.headers()["x-auth-user"], "alice");
+    let denied = browser.get(&fa, &[("x-forwarded-host", "traefik.example.test")]).await;
+    assert_eq!(denied.status(), 403);
+    let unknown = browser.get(&fa, &[("x-forwarded-host", "evil.example.test")]).await;
+    assert_eq!(unknown.status(), 403);
+    let mut stranger = Browser::new();
+    let anon = stranger
+        .get(
+            &fa,
+            &[("x-forwarded-host", "trmnl.example.test"), ("x-forwarded-uri", "/edit")],
+        )
+        .await;
+    assert!(anon.status().is_redirection());
+    let loc = anon.headers()["location"].to_str().unwrap();
+    assert!(loc.contains("rd=https%3A%2F%2Ftrmnl.example.test%2Fedit"), "{loc}");
+
+    // Services page lists only what alice may open.
+    let page = browser.get(&format!("{issuer}/"), &[]).await.text().await.unwrap();
+    assert!(page.contains("Grafana") && page.contains("TRMNL editor"), "{page}");
+    assert!(
+        page.contains(r#"src="https://example.test/avatar.png""#),
+        "avatar missing"
+    );
+    assert!(
+        !page.contains("Traefik") && !page.contains("Secret Admin Tool"),
+        "{page}"
+    );
+
+    // Not allowed into an app whose group she lacks.
+    let admin = browser
+        .get(
+            &format!(
+                "{issuer}/authorize?client_id=admin-only&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcb\
+                 &response_type=code&scope=openid&state=s1"
+            ),
+            &[],
+        )
+        .await;
+    assert!(
+        admin.headers()["location"]
+            .to_str()
+            .unwrap()
+            .contains("error=access_denied")
+    );
+
+    // Public client without PKCE is refused.
+    let no_pkce = browser
+        .get(
+            &format!(
+                "{issuer}/authorize?client_id=kubectl&redirect_uri=http%3A%2F%2Flocalhost%3A8000\
+                 &response_type=code&scope=openid&state=s2"
+            ),
+            &[],
+        )
+        .await;
+    assert!(
+        no_pkce.headers()["location"]
+            .to_str()
+            .unwrap()
+            .contains("error=invalid_request")
+    );
+
+    // Unregistered redirect_uri: error page, never a redirect.
+    let evil = browser
+        .get(
+            &format!("{issuer}/authorize?client_id=grafana&redirect_uri=https%3A%2F%2Fevil.test%2F&response_type=code&scope=openid"),
+            &[],
+        )
+        .await;
+    assert_eq!(evil.status(), 400);
+
+    // Open redirect via login rd is ignored.
+    let rd = stranger
+        .get(&format!("{issuer}/login?rd=https%3A%2F%2Fevil.test%2F"), &[])
+        .await;
+    assert!(rd.status().is_redirection());
+
+    // Someone not on the list sees their sub, and gets no session.
+    *fake.sub.lock().unwrap() = "mallory-sub".into();
+    let mut mallory = Browser::new();
+    let cb = mallory
+        .follow_until(format!("{issuer}/login"), &format!("{issuer}/callback"))
+        .await;
+    let res = mallory.get(&cb, &[]).await;
+    assert_eq!(res.status(), 403);
+    assert!(res.text().await.unwrap().contains("mallory-sub"));
+    assert!(!mallory.cookies.contains_key("crabbyauth"));
+
+    // Bob is listed by email only: a verified address gets him in on his first sign-in...
+    *fake.sub.lock().unwrap() = "bob-sub".into();
+    *fake.email.lock().unwrap() = ("bob@example.org".into(), true);
+    let mut bob = Browser::new();
+    let cb = bob
+        .follow_until(format!("{issuer}/login"), &format!("{issuer}/callback"))
+        .await;
+    let res = bob.get(&cb, &[]).await;
+    assert!(res.status().is_redirection(), "{}", res.status());
+    assert!(bob.cookies.contains_key("crabbyauth"));
+    let ok = bob.get(&fa, &[("x-forwarded-host", "trmnl.example.test")]).await;
+    assert_eq!(ok.headers()["x-auth-user"], "bob");
+
+    // ...an unverified one doesn't.
+    *fake.email.lock().unwrap() = ("bob@example.org".into(), false);
+    let mut fake_bob = Browser::new();
+    let cb = fake_bob
+        .follow_until(format!("{issuer}/login"), &format!("{issuer}/callback"))
+        .await;
+    assert_eq!(fake_bob.get(&cb, &[]).await.status(), 403);
+}
+
+fn jwt_payload(jwt: &str) -> Value {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1).unwrap()).unwrap()).unwrap()
+}
+
+async fn json(res: reqwest::Response) -> Value {
+    serde_json::from_str(&res.text().await.unwrap()).unwrap()
+}

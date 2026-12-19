@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crabbyauth
+  labels: { app: crabbyauth }
+spec:
+  # One replica: used authorization codes are only remembered in memory.
+  # Recreate keeps it that way during rollouts too.
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: crabbyauth }
+  template:
+    metadata:
+      labels: { app: crabbyauth }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: crabbyauth
+          image: ghcr.io/rustunit/crabbyauth:latest
+          ports:
+            - { name: http, containerPort: 8080 }
+          volumeMounts:
+            - { name: config, mountPath: /etc/crabbyauth, readOnly: true }
+            - { name: keys, mountPath: /etc/crabbyauth/keys, readOnly: true }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+      volumes:
+        - name: config
+          configMap: { name: crabbyauth-config }
+        # signing.pem (`crabbyauth keygen`), secret (`crabbyauth secret`), plus client secrets.
+        - name: keys
+          secret: { secretName: crabbyauth-keys }
