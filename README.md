@@ -16,6 +16,8 @@ and gives them groups from a config file.
 
 Requests for local users, SCIM, or a database will be declined. That's the point.
 
+![The services page after signing in](assets/screenshot.png)
+
 ## How it works
 
 | Endpoint | Purpose |
@@ -55,6 +57,12 @@ middleware.
 
 Before using `forwardAuth`, make sure Traefik doesn't trust client-sent
 `X-Forwarded-*` headers (no `forwardedHeaders.insecure`).
+
+## Trying it out
+
+`cargo run --example demo` starts crabbyauth with a fake Google and two fake services;
+open http://localhost:4400/. `cd e2e && npm ci && npx playwright test` signs in through it
+and refreshes the screenshot above.
 
 ## Status
 
