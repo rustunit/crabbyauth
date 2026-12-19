@@ -6,6 +6,10 @@ test("sign in with Google and see your services", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Your services" })).toBeVisible();
   await expect(page.getByText("Alice Example")).toBeVisible();
   await expect(page.getByRole("link", { name: "Sign out" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "crabbyauth on GitHub" })).toHaveAttribute(
+    "href",
+    "https://github.com/rustunit/crabbyauth",
+  );
 
   const tiles = page.locator("a.svc");
   await expect(tiles).toHaveCount(2);
