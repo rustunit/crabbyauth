@@ -18,12 +18,17 @@ use tokio::net::TcpListener;
 
 const CRABBYAUTH: &str = "http://localhost:4400";
 const GOOGLE: &str = "http://localhost:4401";
-const GRAFANA: &str = "http://localhost:4402";
-// Its own host name, so forward-auth has a rule for it.
-const TRAEFIK: &str = "http://127.0.0.1:4403";
+const GRAFANA_HOST: &str = "grafana.example.com";
+const TRAEFIK_HOST: &str = "traefik.example.com";
+const SERVICES_PORT: u16 = 4402;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // SAFETY: before anything else reads the environment.
+    unsafe {
+        std::env::set_var("HTTP_PROXY", format!("http://127.0.0.1:{SERVICES_PORT}"));
+        std::env::set_var("NO_PROXY", "localhost,127.0.0.1");
+    }
     tracing_subscriber::fmt().with_env_filter("info").init();
     serve(4401, fake_google()).await?;
     // The products' real icons, fetched from their repos rather than kept in ours.
@@ -37,8 +42,7 @@ async fn main() -> anyhow::Result<()> {
         "image/png",
     )
     .await?;
-    serve(4402, fake_grafana(grafana_icon)).await?;
-    serve(4403, fake_traefik(traefik_icon)).await?;
+    serve(SERVICES_PORT, fake_services(grafana_icon, traefik_icon)).await?;
 
     let dir = std::env::temp_dir().join(format!("crabbyauth-demo-{}", keys::random_token()));
     std::fs::create_dir_all(&dir)?;
@@ -56,9 +60,9 @@ upstreams:
 clients:
   - id: grafana
     secret: demo
-    redirect_uris: ["{GRAFANA}/login/generic_oauth"]
+    redirect_uris: ["http://{GRAFANA_HOST}/login/generic_oauth"]
     allowed_groups: [admins]
-    portal: {{ name: Grafana, url: "{GRAFANA}/", description: Dashboards and logs }}
+    portal: {{ name: Grafana, url: "http://{GRAFANA_HOST}/", description: Dashboards and logs }}
 users:
   - id: alice
     name: Alice Example
@@ -67,9 +71,9 @@ users:
     identities:
       - {{ upstream: google, sub: "demo-google-sub" }}
 forward_auth:
-  - host: 127.0.0.1
+  - host: {TRAEFIK_HOST}
     allowed_groups: [admins]
-    portal: {{ name: Traefik, url: "{TRAEFIK}/dashboard/", description: Dashboard }}
+    portal: {{ name: Traefik, url: "http://{TRAEFIK_HOST}/dashboard/", description: Dashboard }}
 "#,
         d = dir.display()
     );
@@ -135,46 +139,63 @@ fn fake_google() -> Router {
         .with_state(signer)
 }
 
-fn fake_grafana(icon: Icon) -> Router {
-    Router::new()
-        .route(
-            "/",
-            get(|| async {
-                Html(r#"<html><head><link rel="icon" href="/public/img/icon.svg"></head><body>Grafana</body></html>"#)
-            }),
-        )
-        .route("/public/img/icon.svg", get(move || async move { icon.response() }))
-}
-
-/// Gated like the real thing: every request asks crabbyauth's forward-auth first.
-fn fake_traefik(icon: Icon) -> Router {
-    Router::new().fallback(move |req: Request| async move {
-        let path = req.uri().path().to_string();
-        let mut check = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap()
-            .get(format!("{CRABBYAUTH}/forward-auth"))
-            .header("x-forwarded-proto", "http")
-            .header("x-forwarded-host", "127.0.0.1:4403")
-            .header("x-forwarded-uri", &path);
-        for name in ["cookie", "x-crabbyauth-icon"] {
-            if let Some(v) = req.headers().get(name) {
-                check = check.header(name, v);
+/// Both services on one port, told apart by host name. crabbyauth reaches them
+/// through `HTTP_PROXY`, so its icon fetches see the example.com hosts.
+fn fake_services(grafana_icon: Icon, traefik_icon: Icon) -> Router {
+    Router::new().fallback(move |req: Request| {
+        let (grafana_icon, traefik_icon) = (grafana_icon.clone(), traefik_icon.clone());
+        async move {
+            let host = req
+                .headers()
+                .get("host")
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let path = req.uri().path().to_string();
+            match host.as_str() {
+            GRAFANA_HOST => match path.as_str() {
+                "/" => Html(
+                    r#"<html><head><link rel="icon" href="/public/img/icon.svg"></head><body>Grafana</body></html>"#,
+                )
+                .into_response(),
+                "/public/img/icon.svg" => grafana_icon.response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            },
+            TRAEFIK_HOST => {
+                // Gated like the real thing: every request asks crabbyauth's forward-auth first.
+                if !forward_auth(req.headers().clone(), &path).await {
+                    return (StatusCode::FORBIDDEN, "sign in through crabbyauth").into_response();
+                }
+                match path.as_str() {
+                    "/dashboard/" => Html(
+                        r#"<html><head><link rel="icon" href="/dashboard/icon"></head><body>Traefik</body></html>"#,
+                    )
+                    .into_response(),
+                    "/dashboard/icon" => traefik_icon.response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
             }
-        }
-        if check.send().await.map(|r| r.status() != 200).unwrap_or(true) {
-            return (StatusCode::FORBIDDEN, "sign in through crabbyauth").into_response();
-        }
-        match path.as_str() {
-            "/dashboard/" => {
-                Html(r#"<html><head><link rel="icon" href="/dashboard/icon"></head><body>Traefik</body></html>"#)
-                    .into_response()
-            }
-            "/dashboard/icon" => icon.response(),
             _ => StatusCode::NOT_FOUND.into_response(),
         }
+        }
     })
+}
+
+async fn forward_auth(headers: axum::http::HeaderMap, path: &str) -> bool {
+    let mut check = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("{CRABBYAUTH}/forward-auth"))
+        .header("x-forwarded-proto", "http")
+        .header("x-forwarded-host", TRAEFIK_HOST)
+        .header("x-forwarded-uri", path);
+    for name in ["cookie", "x-crabbyauth-icon"] {
+        if let Some(v) = headers.get(name) {
+            check = check.header(name, v);
+        }
+    }
+    check.send().await.is_ok_and(|r| r.status() == 200)
 }
 
 #[derive(Clone)]
