@@ -605,6 +605,23 @@ async fn full_flow() {
         .follow_until(format!("{issuer}/login"), &format!("{issuer}/callback"))
         .await;
     assert_eq!(fake_bob.get(&cb, &[]).await.status(), 403);
+
+    // Signed out, `/` is a landing page with a button per upstream; sign-out returns there.
+    let landing = Browser::new().get(&format!("{issuer}/"), &[]).await;
+    assert_eq!(landing.status(), 200);
+    assert!(landing.text().await.unwrap().contains(">Sign in with google</a>"));
+    let out = browser.get(&format!("{issuer}/logout"), &[]).await;
+    assert_eq!(out.headers()["location"], format!("{issuer}/?signed_out").as_str());
+    let after = browser
+        .get(&format!("{issuer}/?signed_out"), &[])
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        after.contains("You're signed out.") && !after.contains("Your services"),
+        "{after}"
+    );
 }
 
 fn jwt_payload(jwt: &str) -> Value {

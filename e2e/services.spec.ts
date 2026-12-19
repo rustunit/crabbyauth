@@ -1,8 +1,9 @@
 import { expect, test } from "@playwright/test";
 
 test("sign in with Google and see your services", async ({ page }) => {
-  // Not signed in: crabbyauth -> (fake) Google -> back to the services page.
+  // Not signed in: the landing page, then crabbyauth -> (fake) Google -> services.
   await page.goto("/");
+  await page.getByRole("link", { name: "Sign in with Google" }).click();
   await expect(page.getByRole("heading", { name: "Your services" })).toBeVisible();
   await expect(page.getByText("Alice Example")).toBeVisible();
   await expect(page.getByRole("link", { name: "Sign out" })).toBeVisible();
@@ -21,4 +22,9 @@ test("sign in with Google and see your services", async ({ page }) => {
   }
 
   await page.screenshot({ path: "../assets/screenshot.png", fullPage: true });
+
+  // Signing out lands back on the landing page.
+  await page.getByRole("link", { name: "Sign out" }).click();
+  await expect(page.getByText("You're signed out.")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Sign in with Google" })).toBeVisible();
 });

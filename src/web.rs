@@ -182,7 +182,7 @@ pub async fn logout(AxState(s): AxState<State>, jar: CookieJar, Query(p): Query<
         });
     match registered.or_else(|| p.rd.as_deref().and_then(|rd| s.safe_redirect(rd))) {
         Some(url) => (jar, Redirect::to(url.as_str())).into_response(),
-        None => (jar, page(StatusCode::OK, "Signed out", "<p>You're signed out.</p>")).into_response(),
+        None => (jar, Redirect::to(&format!("{}/?signed_out", s.issuer))).into_response(),
     }
 }
 
@@ -280,9 +280,14 @@ fn services_for(s: &AppState, user: &UserConfig) -> Vec<Service> {
     all
 }
 
-pub async fn index(AxState(s): AxState<State>, jar: CookieJar) -> Response {
+#[derive(Deserialize)]
+pub struct IndexParams {
+    signed_out: Option<String>,
+}
+
+pub async fn index(AxState(s): AxState<State>, jar: CookieJar, Query(p): Query<IndexParams>) -> Response {
     let Some((user, _)) = s.session(&jar) else {
-        return to_login(&s, &format!("{}/", s.issuer));
+        return landing(&s, p.signed_out.is_some());
     };
     let name = user.name.as_deref().unwrap_or(&user.id);
     let avatar = match s.session_picture(&jar) {
@@ -348,6 +353,37 @@ pub async fn index(AxState(s): AxState<State>, jar: CookieJar) -> Response {
         StatusCode::OK,
         "Your services",
         &format!("{me}<h2>Your services</h2>{list}"),
+    )
+}
+
+/// Signed out: one button per upstream, landing back on the services page.
+fn landing(s: &AppState, signed_out: bool) -> Response {
+    let buttons: String = s
+        .upstreams
+        .iter()
+        .map(|u| {
+            let mut url = Url::parse(&format!("{}/login", s.issuer)).expect("issuer");
+            url.query_pairs_mut()
+                .append_pair("upstream", &u.id)
+                .append_pair("rd", &format!("{}/", s.issuer));
+            format!(
+                r#"<a class="primary" href="{}">Sign in with {}</a>"#,
+                esc(url.as_str()),
+                esc(&u.name)
+            )
+        })
+        .collect();
+    let note = if signed_out {
+        r#"<p class="note">You're signed out.</p>"#
+    } else {
+        ""
+    };
+    render(
+        StatusCode::OK,
+        "Sign in",
+        &format!(
+            r#"<section class="card landing">{note}<h1>Sign in</h1><p class="muted">to see the services you have access to.</p><div class="signin">{buttons}</div></section>"#
+        ),
     )
 }
 
@@ -429,6 +465,11 @@ h1{font-size:1.3rem;margin:0 0 .75rem}h2{font-size:1rem;color:var(--muted);font-
 .btn:hover{border-color:var(--accent);color:var(--accent)}
 .button{display:block;margin:.5rem 0;padding:.7rem 1rem;border:1px solid var(--line);border-radius:10px;text-decoration:none;color:inherit;font-weight:600}
 .button:hover{border-color:var(--accent)}
+.landing{text-align:center;padding:2.5rem 1.25rem}.landing h1{font-size:1.5rem;margin:0}
+.signin{display:flex;flex-direction:column;align-items:center;gap:.6rem;margin-top:1.5rem}
+.primary{display:inline-block;min-width:16rem;padding:.75rem 1.25rem;border-radius:10px;background:var(--accent);color:#fff;text-decoration:none;font-weight:700}
+.primary:hover{filter:brightness(1.1)}
+.note{background:var(--chip);color:var(--accent);border-radius:10px;padding:.5rem .75rem;margin:0 0 1.25rem;font-weight:600}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(12rem,1fr));gap:.75rem}
 .svc{display:block;text-decoration:none;color:inherit;transition:border-color .15s,transform .15s}
 .svc:hover{border-color:var(--accent);transform:translateY(-2px)}
