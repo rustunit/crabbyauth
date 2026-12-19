@@ -1,0 +1,9 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: crabbyauth
+spec:
+  # Node drains take one replica at a time.
+  minAvailable: 1
+  selector:
+    matchLabels: { app: crabbyauth }

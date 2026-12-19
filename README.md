@@ -36,7 +36,7 @@ pin the entry afterwards.
 
 ### What being stateless costs
 
-- **One replica.** Used authorization codes are remembered in memory, and codes issued before a restart are rejected.
+- **Codes belong to their replica.** Used authorization codes are remembered in memory. With several replicas, each code names the replica that issued it, and the others pass `/token` requests for it there. Codes from a replica that restarted or went away are rejected; the user just signs in again.
 - **No per-session revocation.** Removing a user takes effect at their next token refresh (access tokens last 10 minutes by default). Removing a key from `signing_key_files` invalidates every token it signed.
 - **Refresh tokens only for confidential clients.** Public clients (kubectl, CLIs) sign in again instead, because a stateless server can't detect refresh-token reuse ([RFC 9700](https://www.rfc-editor.org/rfc/rfc9700.html) §4.14).
 - **No stored audit trail.** Sign-ins and denials are logged to stdout.

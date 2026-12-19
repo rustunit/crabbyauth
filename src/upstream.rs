@@ -46,6 +46,15 @@ pub fn http_client() -> HttpClient {
         .expect("http client")
 }
 
+/// Replica to replica: no redirects, short timeout.
+pub fn peer_client() -> HttpClient {
+    openidconnect::reqwest::ClientBuilder::new()
+        .redirect(openidconnect::reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("peer http client")
+}
+
 impl Upstream {
     pub async fn discover(cfg: &UpstreamConfig, redirect: &Url, http: &HttpClient) -> anyhow::Result<Self> {
         let meta = CoreProviderMetadata::discover_async(IssuerUrl::new(cfg.issuer.clone())?, http)

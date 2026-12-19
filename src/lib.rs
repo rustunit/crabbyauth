@@ -47,6 +47,10 @@ pub struct AppState {
     secure_cookies: bool,
     icon_http: openidconnect::reqwest::Client,
     icons: icons::IconCache,
+    /// Who issued a code: this process (`boot`) at `instance_url`.
+    boot: String,
+    instance_url: Option<String>,
+    peer_http: openidconnect::reqwest::Client,
 }
 
 type State = Arc<AppState>;
@@ -98,6 +102,9 @@ impl AppState {
             used_codes: Mutex::default(),
             icon_http: icons::http_client(),
             icons: icons::IconCache::default(),
+            boot: keys::random_token(),
+            instance_url: config.instance_url.as_ref().map(|u| u.resolve()).transpose()?,
+            peer_http: upstream::peer_client(),
             config,
         })
     }

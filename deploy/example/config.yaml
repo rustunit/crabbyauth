@@ -1,4 +1,6 @@
 issuer: https://id.example.com
+# This replica's address for the others (set per pod in deploy/base). Leave out for one replica.
+instance_url: { env: INSTANCE_URL }
 
 session:
   # Parent domain, so forward-auth sees the session on sibling hosts.

@@ -74,7 +74,19 @@ struct CodeData {
     at: u64,
     iat: u64,
     j: String,
+    /// Issuing replica, so any replica can pass the code back for its single-use check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    o: Option<Owner>,
 }
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Owner {
+    url: String,
+    boot: String,
+}
+
+/// Marks a `/token` request one replica passed to another, so it's never passed on again.
+const FORWARDED: &str = "x-crabbyauth-forwarded";
 
 #[derive(Serialize, Deserialize)]
 struct RefreshData {
@@ -148,6 +160,10 @@ pub async fn authorize(
         at: auth_time,
         iat,
         j: random_token(),
+        o: s.instance_url.as_ref().map(|url| Owner {
+            url: url.clone(),
+            boot: s.boot.clone(),
+        }),
     };
     let code = s.sealer.seal("code", &data, iat + s.config.tokens.code_ttl.as_secs());
     let mut url = Url::parse(&redirect_uri).expect("validated at startup");
@@ -193,6 +209,9 @@ pub async fn token(
     headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
+    if let Some(owner) = foreign_code_owner(&s, &headers, &form) {
+        return forward_token(&s, &owner, &headers, &form).await;
+    }
     let result = match authenticate_client(&s, &headers, &form) {
         Err(e) => Err(e),
         Ok(client) => match form.get("grant_type").map(String::as_str) {
@@ -208,6 +227,50 @@ pub async fn token(
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
+}
+
+/// The other replica that issued this code, if it should handle the request instead.
+fn foreign_code_owner(s: &State, headers: &HeaderMap, form: &HashMap<String, String>) -> Option<Owner> {
+    if headers.contains_key(FORWARDED) || form.get("grant_type").map(String::as_str) != Some("authorization_code") {
+        return None;
+    }
+    let data: CodeData = s.sealer.open("code", form.get("code")?)?;
+    data.o.filter(|o| o.boot != s.boot)
+}
+
+/// Pass the request on unchanged; the issuer authenticates the client and answers.
+async fn forward_token(s: &State, owner: &Owner, headers: &HeaderMap, form: &HashMap<String, String>) -> Response {
+    let body: String = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(form.iter())
+        .finish();
+    let mut req = s
+        .peer_http
+        .post(format!("{}/token", owner.url.trim_end_matches('/')))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(FORWARDED, "1")
+        .body(body);
+    if let Some(auth) = headers.get(header::AUTHORIZATION) {
+        req = req.header(header::AUTHORIZATION, auth.clone());
+    }
+    let res = match req.send().await {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::warn!(peer = %owner.url, error = %err, "forwarding code to its replica failed");
+            return TokenError(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "code issued by another replica",
+            )
+            .into_response();
+        }
+    };
+    let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let body = res.bytes().await.unwrap_or_default();
+    let mut out = (status, body).into_response();
+    let h = out.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    out
 }
 
 fn authenticate_client<'a>(
@@ -277,6 +340,10 @@ fn code_grant(s: &State, client: &ClientConfig, form: &HashMap<String, String>) 
         .ok_or(invalid_grant("invalid or expired code"))?;
     if data.iat < s.started_at {
         return Err(invalid_grant("code issued before restart"));
+    }
+    if data.o.as_ref().is_some_and(|o| o.boot != s.boot) {
+        // Its replica is gone, or forwarding failed: we can't vouch it's unused.
+        return Err(invalid_grant("code issued by another replica"));
     }
     if data.c != client.id {
         return Err(invalid_grant("code was issued to another client"));

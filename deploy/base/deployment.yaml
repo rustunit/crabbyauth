@@ -4,10 +4,11 @@ metadata:
   name: crabbyauth
   labels: { app: crabbyauth }
 spec:
-  # One replica: used authorization codes are only remembered in memory.
-  # Recreate keeps it that way during rollouts too.
-  replicas: 1
-  strategy: { type: Recreate }
+  # Any replica serves any request; codes go back to the replica that issued them
+  # (instance_url). Two keep forward-auth up through rollouts and node loss.
+  replicas: 2
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
   selector:
     matchLabels: { app: crabbyauth }
   template:
@@ -17,11 +18,23 @@ spec:
       securityContext:
         runAsNonRoot: true
         seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app: crabbyauth }
       containers:
         - name: crabbyauth
           image: ghcr.io/rustunit/crabbyauth:latest
           ports:
             - { name: http, containerPort: 8080 }
+          env:
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+            # Read by `instance_url: { env: INSTANCE_URL }` in the config.
+            - name: INSTANCE_URL
+              value: http://$(POD_IP):8080
           volumeMounts:
             - { name: config, mountPath: /etc/crabbyauth, readOnly: true }
             - { name: keys, mountPath: /etc/crabbyauth/keys, readOnly: true }

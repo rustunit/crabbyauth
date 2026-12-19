@@ -16,6 +16,9 @@ pub struct Config {
     pub issuer: Url,
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
+    /// This replica's own address as other replicas reach it, e.g. `http://10.42.0.7:8080`.
+    /// With several replicas, `/token` passes codes to the replica that issued them.
+    pub instance_url: Option<SecretRef>,
     #[serde(default)]
     pub session: SessionConfig,
     #[serde(default)]

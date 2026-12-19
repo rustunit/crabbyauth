@@ -203,8 +203,21 @@ impl Browser {
 }
 
 async fn crabbyauth(upstream: &str, site: &str) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    replicas(upstream, site, 1).await.remove(0)
+}
+
+/// `n` replicas sharing keys and config; the first one's address is the issuer.
+/// With more than one, each gets its own `instance_url`.
+async fn replicas(upstream: &str, site: &str, n: usize) -> Vec<String> {
+    let mut listeners = Vec::new();
+    for _ in 0..n {
+        listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let addrs: Vec<String> = listeners
+        .iter()
+        .map(|l| format!("http://{}", l.local_addr().unwrap()))
+        .collect();
+    let issuer = addrs[0].clone();
     let dir = std::env::temp_dir().join(format!("crabbyauth-test-{}", keys::random_token()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("signing.pem"), keys::generate_signing_pem()).unwrap();
@@ -258,13 +271,69 @@ forward_auth:
 "#,
         d = dir.display()
     );
-    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
     // SAFETY: set once before any reader runs; tests in this file share the value.
     unsafe { std::env::set_var("TEST_GRAFANA_SECRET", "grafana-secret") };
-    let config = Config::load(&dir.join("config.yaml")).unwrap();
-    let state = AppState::new(config).await.unwrap();
-    spawn(router(state), listener).await;
-    issuer
+    for (i, (listener, addr)) in listeners.into_iter().zip(&addrs).enumerate() {
+        let own = if n > 1 {
+            format!("instance_url: {addr}\n")
+        } else {
+            String::new()
+        };
+        let path = dir.join(format!("config-{i}.yaml"));
+        std::fs::write(&path, format!("{own}{yaml}")).unwrap();
+        let state = AppState::new(Config::load(&path).unwrap()).await.unwrap();
+        spawn(router(state), listener).await;
+    }
+    addrs
+}
+
+#[tokio::test]
+async fn codes_redeem_on_any_replica() {
+    let fake = fake_upstream().await;
+    let (site, site_auth) = fake_site().await;
+    let r = replicas(&fake.issuer, &site, 2).await;
+    site_auth.set(r[0].clone()).unwrap();
+    let (a, b) = (r[0].clone(), r[1].clone());
+
+    // Replica A issues the code...
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let auth_url = format!(
+        "{a}/authorize?response_type=code&client_id=kubectl&redirect_uri=http%3A%2F%2Flocalhost%3A8000&scope=openid&code_challenge={}&code_challenge_method=S256",
+        challenge.as_str()
+    );
+    let mut browser = Browser::new();
+    let back = browser.follow_until(auth_url, "http://localhost:8000").await;
+    let code = Url::parse(&back)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .to_string();
+    let redeem = async |at: &str| {
+        reqwest::Client::new()
+            .post(format!("{at}/token"))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", "http://localhost:8000"),
+                ("client_id", "kubectl"),
+                ("code_verifier", verifier.secret()),
+            ])
+            .send()
+            .await
+            .unwrap()
+    };
+
+    // ...replica B passes it back to A, which redeems it once.
+    let first = redeem(&b).await;
+    assert_eq!(first.status(), 200);
+    assert!(first.text().await.unwrap().contains("id_token"));
+    for at in [&a, &b] {
+        let again = redeem(at).await;
+        assert_eq!(again.status(), 400);
+        assert!(again.text().await.unwrap().contains("already used"), "replay on {at}");
+    }
 }
 
 #[tokio::test]
