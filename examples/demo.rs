@@ -58,7 +58,7 @@ users:
 forward_auth:
   - host: 127.0.0.1
     allowed_groups: [admins]
-    portal: {{ name: Traefik, url: "{TRAEFIK}/dashboard/", description: Routing dashboard }}
+    portal: {{ name: Traefik, url: "{TRAEFIK}/dashboard/", description: Dashboard }}
 "#,
         d = dir.display()
     );
@@ -128,7 +128,9 @@ fn fake_grafana() -> Router {
     Router::new()
         .route(
             "/",
-            get(|| async { Html(r#"<html><head><link rel="icon" href="/public/img/icon.svg"></head><body>Grafana</body></html>"#) }),
+            get(|| async {
+                Html(r#"<html><head><link rel="icon" href="/public/img/icon.svg"></head><body>Grafana</body></html>"#)
+            }),
         )
         .route("/public/img/icon.svg", get(|| async { svg(GRAFANA_ICON) }))
 }
