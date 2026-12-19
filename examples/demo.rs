@@ -26,8 +26,21 @@ const TRAEFIK: &str = "http://127.0.0.1:4403";
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter("info").init();
     serve(4401, fake_google()).await?;
-    serve(4402, fake_grafana()).await?;
-    serve(4403, fake_traefik()).await?;
+    // The products' real icons, fetched from their repos rather than kept in ours.
+    let grafana_icon = real_icon(
+        "https://raw.githubusercontent.com/grafana/grafana/main/public/img/grafana_icon.svg",
+        "image/svg+xml",
+        GRAFANA_ICON,
+    )
+    .await;
+    let traefik_icon = real_icon(
+        "https://raw.githubusercontent.com/traefik/traefik/master/webui/public/icons/apple-icon-180x180.png",
+        "image/png",
+        TRAEFIK_ICON,
+    )
+    .await;
+    serve(4402, fake_grafana(grafana_icon)).await?;
+    serve(4403, fake_traefik(traefik_icon)).await?;
 
     let dir = std::env::temp_dir().join(format!("crabbyauth-demo-{}", keys::random_token()));
     std::fs::create_dir_all(&dir)?;
@@ -124,7 +137,7 @@ fn fake_google() -> Router {
         .with_state(signer)
 }
 
-fn fake_grafana() -> Router {
+fn fake_grafana(icon: Icon) -> Router {
     Router::new()
         .route(
             "/",
@@ -132,12 +145,12 @@ fn fake_grafana() -> Router {
                 Html(r#"<html><head><link rel="icon" href="/public/img/icon.svg"></head><body>Grafana</body></html>"#)
             }),
         )
-        .route("/public/img/icon.svg", get(|| async { svg(GRAFANA_ICON) }))
+        .route("/public/img/icon.svg", get(move || async move { icon.response() }))
 }
 
 /// Gated like the real thing: every request asks crabbyauth's forward-auth first.
-fn fake_traefik() -> Router {
-    Router::new().fallback(|req: Request| async move {
+fn fake_traefik(icon: Icon) -> Router {
+    Router::new().fallback(move |req: Request| async move {
         let path = req.uri().path().to_string();
         let mut check = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -157,18 +170,53 @@ fn fake_traefik() -> Router {
         }
         match path.as_str() {
             "/dashboard/" => {
-                Html(r#"<html><head><link rel="icon" type="image/svg+xml" href="/dashboard/icon.svg"></head><body>Traefik</body></html>"#).into_response()
+                Html(r#"<html><head><link rel="icon" href="/dashboard/icon"></head><body>Traefik</body></html>"#)
+                    .into_response()
             }
-            "/dashboard/icon.svg" => svg(TRAEFIK_ICON).into_response(),
+            "/dashboard/icon" => icon.response(),
             _ => StatusCode::NOT_FOUND.into_response(),
         }
     })
 }
 
-fn svg(body: &'static str) -> impl IntoResponse {
-    ([("content-type", "image/svg+xml")], body)
+#[derive(Clone)]
+struct Icon {
+    content_type: &'static str,
+    bytes: Vec<u8>,
 }
 
-// Stand-in icons, drawn for the demo (not the products' logos).
+impl Icon {
+    fn response(&self) -> axum::response::Response {
+        ([("content-type", self.content_type)], self.bytes.clone()).into_response()
+    }
+}
+
+/// The real icon, or the stand-in when offline.
+async fn real_icon(url: &str, content_type: &'static str, fallback: &str) -> Icon {
+    let fetched = async {
+        let res = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .ok()?
+            .get(url)
+            .send()
+            .await
+            .ok()?;
+        res.status().is_success().then_some(())?;
+        res.bytes().await.ok().map(|b| b.to_vec())
+    };
+    match fetched.await {
+        Some(bytes) => Icon { content_type, bytes },
+        None => {
+            tracing::warn!(url, "couldn't fetch the real icon; using a stand-in");
+            Icon {
+                content_type: "image/svg+xml",
+                bytes: fallback.as_bytes().to_vec(),
+            }
+        }
+    }
+}
+
+// Stand-ins for offline runs, drawn for the demo (not the products' logos).
 const GRAFANA_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#f46800"/><rect x="14" y="34" width="8" height="16" rx="2" fill="#fff"/><rect x="28" y="24" width="8" height="26" rx="2" fill="#fff"/><rect x="42" y="14" width="8" height="36" rx="2" fill="#fff"/></svg>"##;
 const TRAEFIK_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#24a1c1"/><path d="M14 22h22l-6-6M50 42H28l6 6" stroke="#fff" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
