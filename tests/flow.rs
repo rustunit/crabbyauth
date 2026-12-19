@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use axum::{
@@ -101,6 +101,44 @@ async fn fake_upstream() -> Arc<Fake> {
     fake
 }
 
+/// A site gated by crabbyauth's forward-auth, like Traefik would do it. Its page
+/// declares an icon, so fetching it needs a grant for the page and the icon.
+async fn fake_site() -> (String, Arc<OnceLock<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let auth: Arc<OnceLock<String>> = Arc::default();
+    let issuer = auth.clone();
+    let app = Router::new().fallback(move |req: axum::extract::Request| {
+        let issuer = issuer.clone();
+        async move {
+            let path = req.uri().path().to_string();
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let mut fwd = http
+                .get(format!("{}/forward-auth", issuer.get().unwrap()))
+                .header("x-forwarded-proto", "http")
+                .header("x-forwarded-host", req.headers()["host"].to_str().unwrap())
+                .header("x-forwarded-uri", &path);
+            if let Some(g) = req.headers().get("x-crabbyauth-icon") {
+                fwd = fwd.header("x-crabbyauth-icon", g.to_str().unwrap());
+            }
+            if fwd.send().await.unwrap().status() != 200 {
+                return (axum::http::StatusCode::FORBIDDEN, "gated").into_response();
+            }
+            match path.as_str() {
+                "/" => axum::response::Html(r#"<html><head><link rel="icon" href="/static/i.png"></head></html>"#)
+                    .into_response(),
+                "/static/i.png" => ([("content-type", "image/png")], b"\x89PNG\r\n\x1a\nfake".to_vec()).into_response(),
+                _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    spawn(app, listener).await;
+    (base, auth)
+}
+
 /// A browser-ish client: follows nothing, keeps cookies by name.
 struct Browser {
     http: reqwest::Client,
@@ -164,7 +202,7 @@ impl Browser {
     }
 }
 
-async fn crabbyauth(upstream: &str) -> String {
+async fn crabbyauth(upstream: &str, site: &str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());
     let dir = std::env::temp_dir().join(format!("crabbyauth-test-{}", keys::random_token()));
@@ -214,6 +252,9 @@ forward_auth:
   - host: traefik.example.test
     allowed_groups: [admins]
     portal: {{ name: Traefik }}
+  - host: 127.0.0.1
+    allowed_groups: [ops]
+    portal: {{ name: Site, url: "{site}/" }}
 "#,
         d = dir.display()
     );
@@ -229,7 +270,9 @@ forward_auth:
 #[tokio::test]
 async fn full_flow() {
     let fake = fake_upstream().await;
-    let issuer = crabbyauth(&fake.issuer).await;
+    let (site, site_auth) = fake_site().await;
+    let issuer = crabbyauth(&fake.issuer, &site).await;
+    site_auth.set(issuer.clone()).unwrap();
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -375,6 +418,39 @@ async fn full_flow() {
         page.contains(r#"src="https://example.test/avatar.png""#),
         "avatar missing"
     );
+
+    // Service icons: fetched through the gate with a grant, else a letter tile.
+    assert!(page.contains(r#"src="/service-icon/h-127.0.0.1""#), "{page}");
+    let gated = http.get(format!("{site}/")).send().await.unwrap();
+    assert_eq!(gated.status(), 403, "the fake site must be gated");
+    let icon = browser.get(&format!("{issuer}/service-icon/h-127.0.0.1"), &[]).await;
+    assert_eq!(icon.status(), 200);
+    assert_eq!(icon.headers()["content-type"], "image/png");
+    assert!(
+        icon.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("sandbox")
+    );
+    assert!(icon.bytes().await.unwrap().starts_with(b"\x89PNG"));
+    let letter = browser.get(&format!("{issuer}/service-icon/c-grafana"), &[]).await;
+    assert_eq!(letter.headers()["content-type"], "image/svg+xml");
+    assert!(letter.text().await.unwrap().contains(">G<"));
+    let hidden = browser.get(&format!("{issuer}/service-icon/c-admin-only"), &[]).await;
+    assert_eq!(hidden.status(), 404, "no icons for services alice can't open");
+    let anon_icon = Browser::new()
+        .get(&format!("{issuer}/service-icon/c-grafana"), &[])
+        .await;
+    assert_eq!(anon_icon.status(), 401);
+    // A grant for one URL doesn't open another.
+    let forged = http
+        .get(format!("{issuer}/forward-auth"))
+        .header("x-forwarded-host", "127.0.0.1")
+        .header("x-crabbyauth-icon", "not-a-grant")
+        .send()
+        .await
+        .unwrap();
+    assert!(forged.status().is_redirection());
     assert!(
         !page.contains("Traefik") && !page.contains("Secret Admin Tool"),
         "{page}"

@@ -11,7 +11,8 @@ and gives them groups from a config file.
 - **One list for everything.** Apps that speak OIDC (Grafana, Gitea, Argo CD,
   kubectl, Pomerium) get a `groups` claim. Apps that don't sit behind Traefik
   `forwardAuth`.
-- **A services page.** Signed-in users see the services their groups give them access to, with links.
+- **A services page.** Signed-in users see the services their groups give them access to, with links
+  and each service's own icon (fetched by crabbyauth, also through its own forward-auth).
 
 Requests for local users, SCIM, or a database will be declined. That's the point.
 

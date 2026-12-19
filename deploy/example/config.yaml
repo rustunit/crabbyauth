@@ -26,6 +26,8 @@ clients:
     secret: { file: /etc/crabbyauth/keys/grafana-client-secret }
     redirect_uris: [https://grafana.example.com/login/generic_oauth]
     allowed_groups: [ops, admins]
+    # Shown on the services page. The icon is the one the page at `url` declares,
+    # then /favicon.ico, then a letter; set `icon: <image url>` to choose one.
     portal: { name: Grafana, url: "https://grafana.example.com/", description: Dashboards }
   - id: kubectl          # public client: PKCE, no refresh tokens
     redirect_uris: [http://localhost:8000]

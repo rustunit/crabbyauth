@@ -189,17 +189,23 @@ pub async fn logout(AxState(s): AxState<State>, jar: CookieJar, Query(p): Query<
 /// Traefik forwardAuth. Traefik sets X-Forwarded-* itself (we don't trust client values there).
 pub async fn forward_auth(AxState(s): AxState<State>, jar: CookieJar, headers: HeaderMap) -> Response {
     let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let Some(host) = h("x-forwarded-host").map(|h| h.split(':').next().unwrap_or(h)) else {
+    let Some(host_port) = h("x-forwarded-host") else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let host = host_port.split(':').next().unwrap_or(host_port);
     let Some(rule) = s.config.forward_auth.iter().find(|r| r.host.eq_ignore_ascii_case(host)) else {
         tracing::warn!(host, "forward-auth: no rule for host");
         return error_page(StatusCode::FORBIDDEN, "No access", "This site isn't configured.");
     };
+    let proto = h("x-forwarded-proto").unwrap_or("https");
+    let uri = h("x-forwarded-uri").unwrap_or("/");
+    let requested = format!("{proto}://{host_port}{uri}");
+    // Our own icon fetch: through for this one URL, as nobody.
+    if h(crate::icons::GRANT_HEADER).is_some_and(|g| s.is_icon_grant(g, &requested)) {
+        return StatusCode::OK.into_response();
+    }
     let Some((user, _)) = s.session(&jar) else {
-        let proto = h("x-forwarded-proto").unwrap_or("https");
-        let uri = h("x-forwarded-uri").unwrap_or("/");
-        return to_login(&s, &format!("{proto}://{host}{uri}"));
+        return to_login(&s, &requested);
     };
     if !in_groups(user, &rule.allowed_groups) {
         tracing::warn!(user = %user.id, host, "forward-auth: denied");
@@ -224,9 +230,12 @@ pub async fn forward_auth(AxState(s): AxState<State>, jar: CookieJar, headers: H
 }
 
 struct Service {
+    /// Stable id for `/service-icon/{key}`.
+    key: String,
     name: String,
     url: String,
     description: Option<String>,
+    icon: Option<String>,
 }
 
 /// Every service the user may open, from both forward-auth rules and OIDC clients.
@@ -244,9 +253,11 @@ fn services_for(s: &AppState, user: &UserConfig) -> Vec<Service> {
                 .map(|u| u.to_string())
                 .unwrap_or_else(|| format!("https://{}/", r.host));
             Some(Service {
+                key: format!("h-{}", r.host.to_ascii_lowercase()),
                 name: p.name.clone(),
                 url,
                 description: p.description.clone(),
+                icon: p.icon.as_ref().map(|u| u.to_string()),
             })
         });
     let clients = s
@@ -257,9 +268,11 @@ fn services_for(s: &AppState, user: &UserConfig) -> Vec<Service> {
         .filter_map(|c| {
             let p = c.portal.as_ref()?;
             Some(Service {
+                key: format!("c-{}", c.id),
                 name: p.name.clone(),
                 url: p.url.as_ref()?.to_string(),
                 description: p.description.clone(),
+                icon: p.icon.as_ref().map(|u| u.to_string()),
             })
         });
     let mut all: Vec<Service> = gated.chain(clients).collect();
@@ -320,8 +333,9 @@ pub async fn index(AxState(s): AxState<State>, jar: CookieJar) -> Response {
                     .map(|d| format!(r#"<div class="muted">{}</div>"#, esc(d)))
                     .unwrap_or_default();
                 format!(
-                    r#"<a class="card svc" href="{}"><div class="svc-name">{}</div>{}<div class="host">{}</div></a>"#,
+                    r#"<a class="card svc" href="{}"><div class="svc-head"><img class="svc-icon" src="/service-icon/{}" alt=""><div class="svc-name">{}</div></div>{}<div class="host">{}</div></a>"#,
                     esc(&x.url),
+                    esc(&percent_encode(&x.key)),
                     esc(&x.name),
                     desc,
                     esc(&host)
@@ -335,6 +349,26 @@ pub async fn index(AxState(s): AxState<State>, jar: CookieJar) -> Response {
         "Your services",
         &format!("{me}<h2>Your services</h2>{list}"),
     )
+}
+
+/// Icons only for services the signed-in user can open.
+pub async fn service_icon(
+    AxState(s): AxState<State>,
+    jar: CookieJar,
+    axum::extract::Path(key): axum::extract::Path<String>,
+) -> Response {
+    let Some((user, _)) = s.session(&jar) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(svc) = services_for(&s, user).into_iter().find(|x| x.key == key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let icon = s.service_icon(&svc.key, &svc.url, svc.icon.as_deref()).await;
+    crate::icons::respond(icon, &svc.name)
+}
+
+fn percent_encode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
 const ICON: &str = include_str!("../assets/icon.svg");
@@ -394,6 +428,7 @@ h1{font-size:1.3rem;margin:0 0 .75rem}h2{font-size:1rem;color:var(--muted);font-
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(12rem,1fr));gap:.75rem}
 .svc{display:block;text-decoration:none;color:inherit;transition:border-color .15s,transform .15s}
 .svc:hover{border-color:var(--accent);transform:translateY(-2px)}
+.svc-head{display:flex;align-items:center;gap:.6rem}.svc-icon{width:32px;height:32px;border-radius:8px;object-fit:contain;flex:none}
 .svc-name{font-weight:700;font-size:1.05rem}.host{color:var(--muted);font-size:.8rem;margin-top:.5rem;font-family:ui-monospace,monospace}
 pre{background:var(--bg);border:1px solid var(--line);padding:.75rem;border-radius:10px;overflow-x:auto}
 "#;
@@ -421,7 +456,7 @@ fn render(status: StatusCode, title: &str, main: &str) -> Response {
     res
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

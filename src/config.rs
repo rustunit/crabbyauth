@@ -133,6 +133,8 @@ pub struct PortalEntry {
     pub name: String,
     pub url: Option<Url>,
     pub description: Option<String>,
+    /// Image URL; by default the icon the service's page declares, then `/favicon.ico`.
+    pub icon: Option<Url>,
 }
 
 #[derive(Debug, Deserialize)]

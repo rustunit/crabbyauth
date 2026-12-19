@@ -2,6 +2,7 @@
 //! through outside providers and adds groups from a config file.
 
 pub mod config;
+mod icons;
 pub mod keys;
 mod oidc;
 pub mod upstream;
@@ -44,6 +45,8 @@ pub struct AppState {
     started_at: u64,
     used_codes: Mutex<HashMap<String, u64>>,
     secure_cookies: bool,
+    icon_http: openidconnect::reqwest::Client,
+    icons: icons::IconCache,
 }
 
 type State = Arc<AppState>;
@@ -93,6 +96,8 @@ impl AppState {
             http,
             started_at: now(),
             used_codes: Mutex::default(),
+            icon_http: icons::http_client(),
+            icons: icons::IconCache::default(),
             config,
         })
     }
@@ -206,6 +211,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(web::index))
         .route("/healthz", get(|| async { "ok" }))
         .route("/icon.svg", get(web::icon))
+        .route("/service-icon/{key}", get(web::service_icon))
         .route("/.well-known/openid-configuration", get(oidc::discovery))
         .route("/jwks", get(oidc::jwks))
         .route("/authorize", get(oidc::authorize))
