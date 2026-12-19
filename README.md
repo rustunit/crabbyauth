@@ -27,6 +27,19 @@ has a Kustomize base. For `forwardAuth`, don't let Traefik trust client-sent
 Try it locally with `cargo run --example demo` (fake Google, two fake apps) on
 http://localhost:4400/. The Playwright test in [e2e/](e2e/) signs in through it.
 
+## Why build another one?
+
+We wanted three things together: sign-in only through outside providers, groups
+from a config file, and no state to run. Nothing we found (December 2026) does all three:
+
+- **Authelia, Kanidm, Pocket ID:** no sign-in through Google.
+- **Authentik, Keycloak, Zitadel:** need Postgres; heavy.
+- **Rauthy:** needs a database or a volume.
+- **Dex:** groups from config only for local users.
+- **Tinyauth:** closest, but groups only come from the upstream provider, and its OIDC provider needs persistence.
+- **Ory Hydra, caddy-security, tsidp:** in-memory only for development, OIDC only for local users, or needs Tailscale.
+- **oauth2-proxy, Vouch, Pomerium:** protect apps, but aren't login providers for them.
+
 ## Trade-offs
 
 - Removing a user takes effect at their next token refresh (10 minutes by default).
