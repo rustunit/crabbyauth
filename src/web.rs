@@ -221,7 +221,10 @@ pub async fn forward_auth(AxState(s): AxState<State>, jar: CookieJar, headers: H
         ("x-auth-user", user.id.clone()),
         ("x-auth-email", user.email.clone()),
         ("x-auth-groups", user.groups.join(",")),
-    ] {
+    ]
+    .into_iter()
+    .chain(s.session_picture(&jar).map(|p| ("x-auth-picture", p)))
+    {
         if let Ok(v) = HeaderValue::from_str(&value) {
             hdrs.insert(name, v);
         }
