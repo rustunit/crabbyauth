@@ -465,6 +465,7 @@ async fn full_flow() {
         .await;
     assert_eq!(ok.status(), 200);
     assert_eq!(ok.headers()["x-auth-user"], "alice");
+    assert_eq!(ok.headers()["x-auth-picture"], "https://example.test/avatar.png");
     let denied = browser.get(&fa, &[("x-forwarded-host", "traefik.example.test")]).await;
     assert_eq!(denied.status(), 403);
     let unknown = browser.get(&fa, &[("x-forwarded-host", "evil.example.test")]).await;
