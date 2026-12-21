@@ -38,7 +38,7 @@ pub struct AppState {
     issuer: String,
     signer: Signer256,
     sealer: Sealer,
-    upstreams: Vec<Upstream>,
+    upstreams: Vec<Arc<Upstream>>,
     client_secrets: HashMap<String, String>,
     http: HttpClient,
     /// Codes issued before this are rejected, so a restart can't reopen used codes.

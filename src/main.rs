@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{future::IntoFuture, path::PathBuf, time::Duration};
 
 use anyhow::Context;
 use crabbyauth::{AppState, config::Config, keys, router};
@@ -28,10 +28,43 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {listen}"))?;
     tracing::info!(%listen, "crabbyauth listening");
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async {
+        shutdown_signal().await;
+        let _ = stopping.send(());
+    });
+    tokio::select! {
+        res = server.into_future() => res?,
+        _ = async {
+            match stopped.await {
+                Ok(()) => tokio::time::sleep(SHUTDOWN_DEADLINE).await,
+                Err(_) => std::future::pending().await,
+            }
+        } => tracing::warn!("connections still open after {SHUTDOWN_DEADLINE:?}; exiting"),
+    }
     Ok(())
+}
+
+/// Keep serving this long after SIGTERM so load balancers drop the pod first.
+const SIGTERM_DRAIN: Duration = Duration::from_secs(5);
+/// Then give open connections this long before exiting anyway.
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Ctrl-C locally, SIGTERM from Kubernetes/Docker.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {
+                tracing::info!("SIGTERM; draining for {SIGTERM_DRAIN:?}");
+                tokio::time::sleep(SIGTERM_DRAIN).await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("shutting down");
 }
