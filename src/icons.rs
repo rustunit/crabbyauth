@@ -43,11 +43,11 @@ pub struct IconCache {
 
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        // Same-host redirects only: Grafana's `/` goes to `/login`, but the grant
-        // header must never follow a request to another host.
+        // Same-origin redirects only: Grafana's `/` goes to `/login`, but the grant
+        // header must never follow a request elsewhere.
         .redirect(reqwest::redirect::Policy::custom(|a| {
-            let same_host = a.previous().first().map(|u| u.host_str()) == Some(a.url().host_str());
-            if a.previous().len() > 3 || !same_host {
+            let same_origin = a.previous().first().map(|u| u.origin()) == Some(a.url().origin());
+            if a.previous().len() > 3 || !same_origin {
                 a.stop()
             } else {
                 a.follow()
@@ -90,7 +90,12 @@ impl AppState {
             ct.starts_with("text/html")
                 .then(|| (base, String::from_utf8_lossy(&body).into_owned()))
         }) {
-            candidates.extend(icon_links(&html, &base));
+            // The page's HTML isn't ours: only follow links back to its own origin.
+            candidates.extend(
+                icon_links(&html, &base)
+                    .into_iter()
+                    .filter(|u| u.origin() == page.origin()),
+            );
         }
         candidates.extend(page.join("/favicon.ico").ok());
         for url in candidates {
@@ -142,8 +147,12 @@ impl AppState {
         Some((base, ct, body))
     }
 
-    /// Whether a forward-auth request is our own icon fetch for exactly this URL.
-    pub(crate) fn is_icon_grant(&self, sealed: &str, requested: &str) -> bool {
+    /// Whether a forward-auth request is our own icon fetch: a GET of exactly this URL.
+    pub(crate) fn is_icon_grant(&self, sealed: &str, method: Option<&str>, requested: &str) -> bool {
+        // A leaked grant must not open anything but the read it was made for.
+        if method != Some("GET") {
+            return false;
+        }
         let Some(grant) = self.sealer.open::<FetchGrant>(GRANT_PURPOSE, sealed) else {
             return false;
         };

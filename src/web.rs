@@ -201,7 +201,7 @@ pub async fn forward_auth(AxState(s): AxState<State>, jar: CookieJar, headers: H
     let uri = h("x-forwarded-uri").unwrap_or("/");
     let requested = format!("{proto}://{host_port}{uri}");
     // Our own icon fetch: through for this one URL, as nobody.
-    if h(crate::icons::GRANT_HEADER).is_some_and(|g| s.is_icon_grant(g, &requested)) {
+    if h(crate::icons::GRANT_HEADER).is_some_and(|g| s.is_icon_grant(g, h("x-forwarded-method"), &requested)) {
         return StatusCode::OK.into_response();
     }
     let Some((user, _)) = s.session(&jar) else {
