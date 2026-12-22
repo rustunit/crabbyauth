@@ -102,39 +102,58 @@ async fn fake_upstream() -> Arc<Fake> {
 }
 
 /// A site gated by crabbyauth's forward-auth, like Traefik would do it. Its page
-/// declares an icon, so fetching it needs a grant for the page and the icon.
+/// declares an icon, so fetching it needs a grant for the page and the icon. It also
+/// links a better (SVG) icon on another origin, which must not be fetched.
 async fn fake_site() -> (String, Arc<OnceLock<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let other = format!("http://{}", other_listener.local_addr().unwrap());
     let auth: Arc<OnceLock<String>> = Arc::default();
     let issuer = auth.clone();
     let app = Router::new().fallback(move |req: axum::extract::Request| {
         let issuer = issuer.clone();
+        let other = other.clone();
         async move {
             let path = req.uri().path().to_string();
             let http = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap();
-            let mut fwd = http
-                .get(format!("{}/forward-auth", issuer.get().unwrap()))
-                .header("x-forwarded-proto", "http")
-                .header("x-forwarded-host", req.headers()["host"].to_str().unwrap())
-                .header("x-forwarded-uri", &path);
-            if let Some(g) = req.headers().get("x-crabbyauth-icon") {
-                fwd = fwd.header("x-crabbyauth-icon", g.to_str().unwrap());
+            let host = req.headers()["host"].to_str().unwrap().to_string();
+            let grant = req
+                .headers()
+                .get("x-crabbyauth-icon")
+                .map(|g| g.to_str().unwrap().to_string());
+            let fa = |method: &str| {
+                http.get(format!("{}/forward-auth", issuer.get().unwrap()))
+                    .header("x-forwarded-method", method)
+                    .header("x-forwarded-proto", "http")
+                    .header("x-forwarded-host", &host)
+                    .header("x-forwarded-uri", &path)
+            };
+            let mut fwd = fa(req.method().as_str());
+            if let Some(g) = &grant {
+                fwd = fwd.header("x-crabbyauth-icon", g);
+                // The same grant replayed as a POST must not get through.
+                let replay = fa("POST").header("x-crabbyauth-icon", g);
+                assert_ne!(replay.send().await.unwrap().status(), 200, "grant passed a POST");
             }
             if fwd.send().await.unwrap().status() != 200 {
                 return (axum::http::StatusCode::FORBIDDEN, "gated").into_response();
             }
             match path.as_str() {
-                "/" => axum::response::Html(r#"<html><head><link rel="icon" href="/static/i.png"></head></html>"#)
-                    .into_response(),
+                "/" => axum::response::Html(format!(
+                    r#"<html><head><link rel="icon" href="{other}/other.svg"><link rel="icon" href="/static/i.png"></head></html>"#
+                ))
+                .into_response(),
+                "/other.svg" => ([("content-type", "image/svg+xml")], "<svg></svg>").into_response(),
                 "/static/i.png" => ([("content-type", "image/png")], b"\x89PNG\r\n\x1a\nfake".to_vec()).into_response(),
                 _ => axum::http::StatusCode::NOT_FOUND.into_response(),
             }
         }
     });
+    spawn(app.clone(), other_listener).await;
     spawn(app, listener).await;
     (base, auth)
 }

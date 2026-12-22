@@ -22,7 +22,8 @@ crabbyauth serve config.yaml
 
 All options are in [deploy/example/config.yaml](deploy/example/config.yaml); [deploy/](deploy/)
 has a Kustomize base. For `forwardAuth`, don't let Traefik trust client-sent
-`X-Forwarded-*` headers.
+`X-Forwarded-*` headers. Behind another proxy, send `X-Forwarded-Host`, `-Proto`,
+`-Uri` and `-Method`; without `-Method`, icons of gated services don't load.
 
 Try it locally with `cargo run --example demo` (fake Google, two fake apps) on
 http://localhost:4400/. The Playwright test in [e2e/](e2e/) signs in through it.
