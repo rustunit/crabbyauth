@@ -36,7 +36,8 @@ pub struct Config {
 #[serde(deny_unknown_fields, default)]
 pub struct SessionConfig {
     pub cookie_name: String,
-    /// Set to a parent domain (e.g. `example.com`) so forward-auth works on sibling hosts.
+    /// Parent domain (e.g. `example.com`) for the forward-auth cookie, so gated sibling
+    /// hosts receive it. The issuer's own session cookie is always host-only.
     pub cookie_domain: Option<String>,
     #[serde(with = "humantime_serde")]
     pub ttl: Duration,
@@ -220,6 +221,11 @@ impl Config {
         ensure!(
             self.issuer.scheme() == "https" || is_loopback(&self.issuer),
             "issuer must be https (http only on localhost)"
+        );
+        let name = &self.session.cookie_name;
+        ensure!(
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "session.cookie_name may only contain letters, digits, `_` and `-`"
         );
         ensure!(
             !self.keys.signing_key_files.is_empty(),

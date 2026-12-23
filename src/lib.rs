@@ -16,9 +16,10 @@ use std::{
 
 use axum::{
     Router,
+    http::{HeaderMap, header},
     routing::{any, get, post},
 };
-use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use axum_extra::extract::cookie::{Cookie, SameSite};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -65,6 +66,30 @@ struct Session {
 }
 
 const LOGIN_COOKIE: &str = "crabbyauth_login";
+
+/// Values of the cookies with exactly this name. `CookieJar` percent-decodes names,
+/// so `%5F%5FHost-x` set by a sibling host would pass as `__Host-x`.
+fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> {
+    // Byte-wise: one non-ASCII cookie from another app mustn't hide all the others.
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|b| *b == b';'))
+        .filter_map(|c| std::str::from_utf8(c).ok()?.trim().split_once('='))
+        .filter(move |(n, _)| *n == name)
+        .map(|(_, v)| v)
+}
+
+/// The one cookie of this name; a `__Host-` cookie that shows up twice was tampered with.
+fn exact_cookie<'a>(headers: &'a HeaderMap, name: &'a str) -> Option<&'a str> {
+    let mut values = cookies(headers, name);
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+// Seal purposes. Distinct, so the shared gate cookie can't be replayed as an issuer session.
+const SESSION: &str = "issuer-session";
+const GATE_SESSION: &str = "gate-session";
 
 impl AppState {
     pub async fn new(config: Config) -> anyhow::Result<Self> {
@@ -137,50 +162,96 @@ impl AppState {
         find(IdentityKey::Email(email.to_lowercase())).map(|u| (u, true))
     }
 
-    /// The signed-in user, if the session cookie is valid and they're still in the config.
-    fn session(&self, jar: &CookieJar) -> Option<(&UserConfig, u64)> {
-        let cookie = jar.get(&self.config.session.cookie_name)?;
-        let session: Session = self.sealer.open("session", cookie.value())?;
-        Some((self.user(&session.u)?, session.at))
+    /// The issuer's own session cookie: host-only, so sibling hosts can't read it.
+    fn session_cookie_name(&self) -> String {
+        self.host_cookie_name(&self.config.session.cookie_name)
     }
 
-    /// The avatar from the session cookie, if any.
-    fn session_picture(&self, jar: &CookieJar) -> Option<String> {
-        let cookie = jar.get(&self.config.session.cookie_name)?;
-        self.sealer.open::<Session>("session", cookie.value())?.p
+    /// The forward-auth cookie: shared with `cookie_domain`, so gated hosts receive it.
+    /// It only opens `/forward-auth`, never `/authorize` or the services page.
+    fn gate_cookie_name(&self) -> String {
+        // `__Secure-`: a plain-http page under the domain can't set it.
+        let prefix = if self.secure_cookies { "__Secure-" } else { "" };
+        format!("{prefix}{}_gate", self.config.session.cookie_name)
     }
 
-    fn session_cookie(&self, user: &UserConfig, picture: Option<String>) -> Cookie<'static> {
+    /// Clears the session cookie older versions shared with `cookie_domain`.
+    fn legacy_cookie_removal(&self) -> Option<Cookie<'static>> {
+        let name = self.config.session.cookie_name.clone();
+        let domain = self.config.session.cookie_domain.clone()?;
+        // Over http the name is the issuer session's own.
+        (name != self.session_cookie_name()).then(|| {
+            let mut cookie = self.cookie(name, String::new());
+            cookie.set_domain(domain);
+            cookie
+        })
+    }
+
+    /// `__Host-` where the browser allows it, so sibling hosts can't set the cookie.
+    fn host_cookie_name(&self, name: &str) -> String {
+        if self.secure_cookies {
+            format!("__Host-{name}")
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// State kept between sending the browser to the upstream and its return.
+    fn login_cookie_name(&self) -> String {
+        self.host_cookie_name(LOGIN_COOKIE)
+    }
+
+    fn open_session(&self, sealed: &str, purpose: &str) -> Option<(&UserConfig, Session)> {
+        let session: Session = self.sealer.open(purpose, sealed)?;
+        Some((self.user(&session.u)?, session))
+    }
+
+    /// The signed-in user at the issuer, if they're still in the config.
+    fn session(&self, headers: &HeaderMap) -> Option<(&UserConfig, Session)> {
+        self.open_session(exact_cookie(headers, &self.session_cookie_name())?, SESSION)
+    }
+
+    /// The signed-in user on a gated host.
+    fn gate_session(&self, headers: &HeaderMap) -> Option<(&UserConfig, Session)> {
+        // Any host under `cookie_domain` can add a second one (or an old `cookie_domain`
+        // left one behind): take the newest that opens instead of locking the user out.
+        cookies(headers, &self.gate_cookie_name())
+            .filter_map(|c| self.open_session(c, GATE_SESSION))
+            .max_by_key(|(_, session)| session.at)
+    }
+
+    /// Both cookies for a fresh sign-in; with an empty `user`, the cookies that clear them.
+    fn session_cookies(&self, user: Option<(&UserConfig, Option<String>)>) -> [Cookie<'static>; 2] {
         let at = now();
-        let ttl = self.config.session.ttl.as_secs();
-        let value = self.sealer.seal(
-            "session",
-            &Session {
-                u: user.id.clone(),
-                at,
-                p: picture,
-            },
-            at + ttl,
-        );
-        // Browser-session cookie; the sealed expiry is what actually ends the session.
-        self.cookie(self.config.session.cookie_name.clone(), value)
+        let seal = |purpose: &str| match &user {
+            Some((user, picture)) => self.sealer.seal(
+                purpose,
+                &Session {
+                    u: user.id.clone(),
+                    at,
+                    p: picture.clone(),
+                },
+                at + self.config.session.ttl.as_secs(),
+            ),
+            None => String::new(),
+        };
+        // Browser-session cookies; the sealed expiry is what actually ends the session.
+        let session = self.cookie(self.session_cookie_name(), seal(SESSION));
+        let mut gate = self.cookie(self.gate_cookie_name(), seal(GATE_SESSION));
+        if let Some(domain) = &self.config.session.cookie_domain {
+            gate.set_domain(domain.clone());
+        }
+        [session, gate]
     }
 
-    fn clear_session_cookie(&self) -> Cookie<'static> {
-        self.cookie(self.config.session.cookie_name.clone(), String::new())
-    }
-
+    /// A host-only cookie.
     fn cookie(&self, name: String, value: String) -> Cookie<'static> {
-        let mut cookie = Cookie::build((name, value))
+        Cookie::build((name, value))
             .path("/")
             .http_only(true)
             .secure(self.secure_cookies)
             .same_site(SameSite::Lax)
-            .build();
-        if let Some(domain) = &self.config.session.cookie_domain {
-            cookie.set_domain(domain.clone());
-        }
-        cookie
+            .build()
     }
 
     /// Where we may send the browser after sign-in or sign-out: our own pages,
