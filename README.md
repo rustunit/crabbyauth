@@ -49,6 +49,13 @@ deployments. Nothing we found (December 2026) does all four:
 - Refresh tokens only for confidential clients; CLIs sign in again.
 - Sign-ins are logged to stdout, not stored.
 - If a replica crashes, sign-ins it had in progress must be retried; sessions survive.
+- Hosts behind `forwardAuth` share one cookie (`cookie_domain`). It can't be used at
+  crabbyauth itself (no tokens, no services page), but every host under that domain,
+  gated or not, receives it and can set it: it could replay a user's cookie at the
+  gated hosts, or plant its own. Trust every host under `cookie_domain`, or give
+  crabbyauth and the gated apps a parent domain of their own.
+- Browsers treat sibling subdomains as the same site, so `SameSite` doesn't stop one
+  from sending requests to a gated app. Apps need their own CSRF protection.
 
 ## Status
 

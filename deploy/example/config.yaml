@@ -4,7 +4,8 @@ issuer: https://id.example.com
 instance_url: { env: INSTANCE_URL }
 
 session:
-  # Parent domain, so forward-auth sees the session on sibling hosts.
+  # Parent domain for the forward-auth cookie, so gated sibling hosts receive it.
+  # Every host under it, gated or not, gets that cookie: trust them all (README, Trade-offs).
   cookie_domain: example.com
   ttl: 12h
 

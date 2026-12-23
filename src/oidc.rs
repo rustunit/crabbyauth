@@ -8,7 +8,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
-use axum_extra::extract::cookie::CookieJar;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -98,7 +97,7 @@ struct RefreshData {
 
 pub async fn authorize(
     AxState(s): AxState<State>,
-    jar: CookieJar,
+    headers: HeaderMap,
     RawQuery(raw): RawQuery,
     Query(p): Query<AuthorizeParams>,
 ) -> Response {
@@ -135,7 +134,7 @@ pub async fn authorize(
         (None, _) => {}
     }
 
-    let Some((user, auth_time)) = s.session(&jar) else {
+    let Some((user, crate::Session { at: auth_time, .. })) = s.session(&headers) else {
         if p.prompt.as_deref().is_some_and(|x| x.split(' ').any(|v| v == "none")) {
             return fail("login_required", "no session");
         }

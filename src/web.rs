@@ -9,7 +9,7 @@ use axum_extra::extract::cookie::CookieJar;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{AppState, LOGIN_COOKIE, State, config::UserConfig, in_groups, keys::ct_eq, now};
+use crate::{AppState, State, config::UserConfig, in_groups, keys::ct_eq, now};
 
 /// What we remember between sending the browser to the upstream and its return.
 #[derive(Serialize, Deserialize)]
@@ -76,9 +76,7 @@ pub async fn login(AxState(s): AxState<State>, jar: CookieJar, Query(p): Query<L
         rd,
     };
     let sealed = s.sealer.seal("login", &state, now() + LOGIN_TTL);
-    let mut cookie = s.cookie(LOGIN_COOKIE.into(), sealed);
-    cookie.set_path("/callback");
-    cookie.unset_domain();
+    let cookie = s.cookie(s.login_cookie_name(), sealed);
     (jar.add(cookie), Redirect::to(start.url.as_str())).into_response()
 }
 
@@ -89,8 +87,14 @@ pub struct CallbackParams {
     error: Option<String>,
 }
 
-pub async fn callback(AxState(s): AxState<State>, jar: CookieJar, Query(p): Query<CallbackParams>) -> Response {
-    let login: Option<LoginState> = jar.get(LOGIN_COOKIE).and_then(|c| s.sealer.open("login", c.value()));
+pub async fn callback(
+    AxState(s): AxState<State>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Query(p): Query<CallbackParams>,
+) -> Response {
+    let login: Option<LoginState> =
+        crate::exact_cookie(&headers, &s.login_cookie_name()).and_then(|c| s.sealer.open("login", c));
     let Some(login) = login else {
         return error_page(StatusCode::BAD_REQUEST, "Sign-in expired", "Please start again.");
     };
@@ -143,17 +147,15 @@ pub async fn callback(AxState(s): AxState<State>, jar: CookieJar, Query(p): Quer
     } else {
         tracing::info!(user = %user.id, upstream = %upstream.id, picture = identity.picture.is_some(), "signed in");
     }
-    let jar = jar
-        .remove(login_cookie_removal(&s))
-        .add(s.session_cookie(user, identity.picture.clone()));
+    let [session, gate] = s.session_cookies(Some((user, identity.picture.clone())));
+    let mut jar = jar
+        .remove(s.cookie(s.login_cookie_name(), String::new()))
+        .add(session)
+        .add(gate);
+    if let Some(legacy) = s.legacy_cookie_removal() {
+        jar = jar.remove(legacy);
+    }
     (jar, Redirect::to(&login.rd)).into_response()
-}
-
-fn login_cookie_removal(s: &AppState) -> axum_extra::extract::cookie::Cookie<'static> {
-    let mut cookie = s.cookie(LOGIN_COOKIE.into(), String::new());
-    cookie.set_path("/callback");
-    cookie.unset_domain();
-    cookie
 }
 
 #[derive(Deserialize)]
@@ -164,7 +166,11 @@ pub struct LogoutParams {
 }
 
 pub async fn logout(AxState(s): AxState<State>, jar: CookieJar, Query(p): Query<LogoutParams>) -> Response {
-    let jar = jar.remove(s.clear_session_cookie());
+    let [session, gate] = s.session_cookies(None);
+    let mut jar = jar.remove(session).remove(gate);
+    if let Some(legacy) = s.legacy_cookie_removal() {
+        jar = jar.remove(legacy);
+    }
     let registered = p
         .post_logout_redirect_uri
         .filter(|uri| {
@@ -187,7 +193,7 @@ pub async fn logout(AxState(s): AxState<State>, jar: CookieJar, Query(p): Query<
 }
 
 /// Traefik forwardAuth. Traefik sets X-Forwarded-* itself (we don't trust client values there).
-pub async fn forward_auth(AxState(s): AxState<State>, jar: CookieJar, headers: HeaderMap) -> Response {
+pub async fn forward_auth(AxState(s): AxState<State>, headers: HeaderMap) -> Response {
     let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let Some(host_port) = h("x-forwarded-host") else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -204,7 +210,7 @@ pub async fn forward_auth(AxState(s): AxState<State>, jar: CookieJar, headers: H
     if h(crate::icons::GRANT_HEADER).is_some_and(|g| s.is_icon_grant(g, h("x-forwarded-method"), &requested)) {
         return StatusCode::OK.into_response();
     }
-    let Some((user, _)) = s.session(&jar) else {
+    let Some((user, session)) = s.gate_session(&headers) else {
         return to_login(&s, &requested);
     };
     if !in_groups(user, &rule.allowed_groups) {
@@ -223,7 +229,7 @@ pub async fn forward_auth(AxState(s): AxState<State>, jar: CookieJar, headers: H
         ("x-auth-groups", user.groups.join(",")),
     ]
     .into_iter()
-    .chain(s.session_picture(&jar).map(|p| ("x-auth-picture", p)))
+    .chain(session.p.map(|p| ("x-auth-picture", p)))
     {
         if let Ok(v) = HeaderValue::from_str(&value) {
             hdrs.insert(name, v);
@@ -288,12 +294,12 @@ pub struct IndexParams {
     signed_out: Option<String>,
 }
 
-pub async fn index(AxState(s): AxState<State>, jar: CookieJar, Query(p): Query<IndexParams>) -> Response {
-    let Some((user, _)) = s.session(&jar) else {
+pub async fn index(AxState(s): AxState<State>, headers: HeaderMap, Query(p): Query<IndexParams>) -> Response {
+    let Some((user, session)) = s.session(&headers) else {
         return landing(&s, p.signed_out.is_some());
     };
     let name = user.name.as_deref().unwrap_or(&user.id);
-    let avatar = match s.session_picture(&jar) {
+    let avatar = match session.p {
         // no-referrer: Google's avatar host refuses some cross-site referrers.
         Some(url) => format!(
             r#"<img class="avatar" src="{}" alt="" referrerpolicy="no-referrer">"#,
@@ -393,10 +399,10 @@ fn landing(s: &AppState, signed_out: bool) -> Response {
 /// Icons only for services the signed-in user can open.
 pub async fn service_icon(
     AxState(s): AxState<State>,
-    jar: CookieJar,
+    headers: HeaderMap,
     axum::extract::Path(key): axum::extract::Path<String>,
 ) -> Response {
-    let Some((user, _)) = s.session(&jar) else {
+    let Some((user, _)) = s.session(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let Some(svc) = services_for(&s, user).into_iter().find(|x| x.key == key) else {

@@ -570,6 +570,52 @@ async fn full_flow() {
     assert_eq!(denied.status(), 403);
     let unknown = browser.get(&fa, &[("x-forwarded-host", "evil.example.test")]).await;
     assert_eq!(unknown.status(), 403);
+    // The gate cookie gated hosts receive is no session at the issuer, under either
+    // name; the issuer's own cookie doesn't open gated hosts.
+    let (session, gate) = (
+        browser.cookies["crabbyauth"].clone(),
+        browser.cookies["crabbyauth_gate"].clone(),
+    );
+    for name in ["crabbyauth", "crabbyauth_gate"] {
+        let mut replay = Browser::new();
+        replay.cookies.insert(name.into(), gate.clone());
+        let home = replay.get(&format!("{issuer}/"), &[]).await.text().await.unwrap();
+        assert!(home.contains("Sign in with"), "gate cookie as {name} opened the issuer");
+    }
+    // A second cookie of the session's name (a sibling host can plant one) ends the
+    // session instead of being picked, and a percent-encoded name isn't the session.
+    for planted in ["crabbyauth=x", "%63rabbyauth=x"] {
+        let res = http
+            .get(format!("{issuer}/"))
+            .header("cookie", format!("crabbyauth={session}; {planted}"))
+            .send()
+            .await
+            .unwrap();
+        let signed_in = !res.text().await.unwrap().contains("Sign in with");
+        assert_eq!(signed_in, planted.starts_with('%'), "{planted}");
+    }
+    // Neither a stray second gate cookie nor another app's non-ASCII one locks anyone out.
+    let res = http
+        .get(&fa)
+        .header("x-forwarded-host", "trmnl.example.test")
+        .header(
+            "cookie",
+            reqwest::header::HeaderValue::from_bytes(
+                format!("lang=日本語; crabbyauth_gate=junk; crabbyauth_gate={gate}").as_bytes(),
+            )
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let mut issuer_only = Browser::new();
+    issuer_only.cookies.insert("crabbyauth".into(), session);
+    let res = issuer_only
+        .get(&fa, &[("x-forwarded-host", "trmnl.example.test")])
+        .await;
+    assert!(res.status().is_redirection(), "issuer cookie opened a gated host");
+
     let mut stranger = Browser::new();
     let anon = stranger
         .get(
