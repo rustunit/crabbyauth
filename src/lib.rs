@@ -294,6 +294,7 @@ pub fn router(state: AppState) -> Router {
         .route("/jwks", get(oidc::jwks))
         .route("/authorize", get(oidc::authorize))
         .route("/token", post(oidc::token))
+        .route("/token/forwarded", post(oidc::forwarded_token))
         .route("/userinfo", get(oidc::userinfo).post(oidc::userinfo))
         .route("/login", get(web::login))
         .route("/callback", get(web::callback))

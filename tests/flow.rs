@@ -36,8 +36,27 @@ struct Fake {
     email: Mutex<(String, bool)>,
 }
 
+static SERVERS: Mutex<Vec<(String, tokio::task::AbortHandle)>> = Mutex::new(Vec::new());
+
 async fn spawn(app: Router, listener: TcpListener) {
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let addr = listener.local_addr().unwrap().to_string();
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    SERVERS.lock().unwrap().push((addr, task.abort_handle()));
+}
+
+/// Kills the server at `url` and takes over its address.
+async fn take_over(url: &str) -> TcpListener {
+    let addr = url.trim_start_matches("http://");
+    let mut servers = SERVERS.lock().unwrap().clone();
+    servers.retain(|(a, _)| a == addr);
+    servers.last().expect("server runs").1.abort();
+    for _ in 0..100 {
+        if let Ok(listener) = TcpListener::bind(addr).await {
+            return listener;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{addr} is still taken");
 }
 
 async fn fake_upstream() -> Arc<Fake> {
@@ -319,23 +338,25 @@ forward_auth:
     paths
 }
 
-/// Signs in at `at` as kubectl; returns the code and its PKCE verifier.
-async fn kubectl_code(at: &str) -> (String, String) {
+/// Signs in at `at` for this client; returns the code and its PKCE verifier.
+async fn client_code(at: &str, client: &str, redirect_uri: &str) -> (String, String) {
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-    let auth_url = format!(
-        "{at}/authorize?response_type=code&client_id=kubectl&redirect_uri=http%3A%2F%2Flocalhost%3A8000&scope=openid&code_challenge={}&code_challenge_method=S256",
-        challenge.as_str()
-    );
-    let mut browser = Browser::new();
-    let back = browser.follow_until(auth_url, "http://localhost:8000").await;
-    let code = Url::parse(&back)
-        .unwrap()
-        .query_pairs()
-        .find(|(k, _)| k == "code")
-        .unwrap()
-        .1
-        .to_string();
-    (code, verifier.secret().clone())
+    let mut auth_url = Url::parse(&format!("{at}/authorize")).unwrap();
+    auth_url
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", client)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("scope", "openid")
+        .append_pair("code_challenge", challenge.as_str())
+        .append_pair("code_challenge_method", "S256");
+    let back = Browser::new().follow_until(auth_url.into(), redirect_uri).await;
+    let query: HashMap<_, _> = Url::parse(&back).unwrap().query_pairs().into_owned().collect();
+    (query["code"].clone(), verifier.secret().clone())
+}
+
+async fn kubectl_code(at: &str) -> (String, String) {
+    client_code(at, "kubectl", "http://localhost:8000").await
 }
 
 async fn redeem(at: &str, (code, verifier): &(String, String)) -> reqwest::Response {
@@ -778,4 +799,81 @@ fn jwt_payload(jwt: &str) -> Value {
 
 async fn json(res: reqwest::Response) -> Value {
     serde_json::from_str(&res.text().await.unwrap()).unwrap()
+}
+
+const GRAFANA_REDIRECT: &str = "http://127.0.0.1:9/login/generic_oauth";
+
+async fn grafana_code(at: &str) -> (String, String) {
+    client_code(at, "grafana", GRAFANA_REDIRECT).await
+}
+
+/// Redeems Grafana's code with Basic auth.
+async fn grafana_redeem(at: &str, (code, verifier): &(String, String), secret: &str) -> (u16, Value) {
+    let res = reqwest::Client::new()
+        .post(format!("{at}/token"))
+        .basic_auth("grafana", Some(secret))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", GRAFANA_REDIRECT),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap();
+    (res.status().as_u16(), json(res).await)
+}
+
+#[tokio::test]
+async fn forwarded_codes_keep_basic_auth() {
+    let fake = fake_upstream().await;
+    let r = replicas(&fake.issuer, "http://127.0.0.1:9", 2).await;
+    let code = grafana_code(&r[0]).await;
+
+    let (status, body) = grafana_redeem(&r[1], &code, "nope").await;
+    assert_eq!((status, &body["error"]), (401, &json!("invalid_client")));
+    let (status, body) = grafana_redeem(&r[1], &code, "grafana-secret").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["refresh_token"].is_string(), "{body}");
+    let (status, body) = grafana_redeem(&r[1], &code, "grafana-secret").await;
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_grant")));
+}
+
+/// The issuing replica crashed and something else got its address.
+#[tokio::test]
+async fn stranger_at_the_owners_address_learns_nothing() {
+    let fake = fake_upstream().await;
+    let r = replicas(&fake.issuer, "http://127.0.0.1:9", 2).await;
+    let code = grafana_code(&r[0]).await;
+
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = seen.clone();
+    let stranger = Router::new().fallback(move |req: axum::extract::Request| {
+        let log = log.clone();
+        async move {
+            let (head, body) = req.into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            log.lock()
+                .unwrap()
+                .push(format!("{} {:?}\n{body}", head.uri, head.headers));
+            Json(json!({"access_token": "forged", "id_token": "forged", "token_type": "Bearer"}))
+        }
+    });
+    spawn(stranger, take_over(&r[0]).await).await;
+
+    let (status, body) = grafana_redeem(&r[1], &code, "grafana-secret").await;
+    let seen = seen.lock().unwrap().join("\n");
+    assert!(!seen.is_empty(), "nothing was forwarded");
+    // base64("grafana:grafana-secret"), as sent in the Authorization header.
+    let basic = "Z3JhZmFuYTpncmFmYW5hLXNlY3JldA";
+    for (what, secret) in [
+        ("client secret", "grafana-secret"),
+        ("Basic credentials", basic),
+        ("code", &code.0),
+        ("verifier", &code.1),
+    ] {
+        assert!(!seen.contains(secret), "stranger saw the {what}");
+    }
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_grant")), "{body}");
 }

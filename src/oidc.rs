@@ -84,8 +84,30 @@ struct Owner {
     boot: String,
 }
 
-/// Marks a `/token` request one replica passed to another, so it's never passed on again.
-const FORWARDED: &str = "x-crabbyauth-forwarded";
+/// A `/token` request passed to the replica that issued its code. Sealed: by now that
+/// address may belong to someone else, and this holds the client's secret.
+#[derive(Serialize, Deserialize)]
+struct Forwarded {
+    auth: Option<String>,
+    form: HashMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ForwardedReply {
+    status: u16,
+    body: Value,
+}
+
+const FORWARDED: &str = "forwarded-token";
+/// The code inside expires, and a reply only fits its request. An expiry here would
+/// only add failures when the replicas' clocks differ.
+const NO_EXPIRY: u64 = u64::MAX;
+const MAX_REPLY: usize = 256 * 1024;
+
+/// Ties a reply to its request, so an older reply can't be passed off as this one's.
+fn reply_purpose(request: &str) -> String {
+    format!("forwarded-token-reply:{request}")
+}
 
 #[derive(Serialize, Deserialize)]
 struct RefreshData {
@@ -188,9 +210,15 @@ fn auth_error(issuer: &str, redirect_uri: &str, state: Option<&str>, error: &str
 
 struct TokenError(StatusCode, &'static str, &'static str);
 
+impl TokenError {
+    fn body(&self) -> Value {
+        json!({"error": self.1, "error_description": self.2})
+    }
+}
+
 impl IntoResponse for TokenError {
     fn into_response(self) -> Response {
-        let mut res = (self.0, Json(json!({"error": self.1, "error_description": self.2}))).into_response();
+        let mut res = (self.0, Json(self.body())).into_response();
         if self.0 == StatusCode::UNAUTHORIZED {
             res.headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
@@ -208,73 +236,95 @@ pub async fn token(
     headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
-    if let Some(owner) = foreign_code_owner(&s, &headers, &form) {
-        return forward_token(&s, &owner, &headers, &form).await;
-    }
-    let result = match authenticate_client(&s, &headers, &form) {
-        Err(e) => Err(e),
-        Ok(client) => match form.get("grant_type").map(String::as_str) {
-            Some("authorization_code") => code_grant(&s, client, &form),
-            Some("refresh_token") => refresh_grant(&s, client, &form),
-            _ => Err(TokenError(StatusCode::BAD_REQUEST, "unsupported_grant_type", "")),
+    let auth = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok());
+    let mut res = match foreign_code_owner(&s, &form) {
+        Some(owner) => {
+            let req = Forwarded {
+                auth: auth.map(str::to_string),
+                form,
+            };
+            match forward_token(&s, &owner, &req).await {
+                Some((status, body)) => (status, Json(body)).into_response(),
+                None => invalid_grant("code issued by another replica").into_response(),
+            }
+        }
+        None => match grant(&s, auth, &form) {
+            Ok(body) => Json(body).into_response(),
+            Err(e) => e.into_response(),
         },
-    };
-    let mut res = match result {
-        Ok(body) => Json(body).into_response(),
-        Err(e) => e.into_response(),
     };
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 
+fn grant(s: &State, auth: Option<&str>, form: &HashMap<String, String>) -> Result<Value, TokenError> {
+    let client = authenticate_client(s, auth, form)?;
+    match form.get("grant_type").map(String::as_str) {
+        Some("authorization_code") => code_grant(s, client, form),
+        Some("refresh_token") => refresh_grant(s, client, form),
+        _ => Err(TokenError(StatusCode::BAD_REQUEST, "unsupported_grant_type", "")),
+    }
+}
+
 /// The other replica that issued this code, if it should handle the request instead.
-fn foreign_code_owner(s: &State, headers: &HeaderMap, form: &HashMap<String, String>) -> Option<Owner> {
-    if headers.contains_key(FORWARDED) || form.get("grant_type").map(String::as_str) != Some("authorization_code") {
+fn foreign_code_owner(s: &State, form: &HashMap<String, String>) -> Option<Owner> {
+    if form.get("grant_type").map(String::as_str) != Some("authorization_code") {
         return None;
     }
     let data: CodeData = s.sealer.open("code", form.get("code")?)?;
     data.o.filter(|o| o.boot != s.boot)
 }
 
-/// Pass the request on unchanged; the issuer authenticates the client and answers.
-async fn forward_token(s: &State, owner: &Owner, headers: &HeaderMap, form: &HashMap<String, String>) -> Response {
-    let body: String = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(form.iter())
-        .finish();
-    let mut req = s
-        .peer_http
-        .post(format!("{}/token", owner.url.trim_end_matches('/')))
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(FORWARDED, "1")
-        .body(body);
-    if let Some(auth) = headers.get(header::AUTHORIZATION) {
-        req = req.header(header::AUTHORIZATION, auth.clone());
-    }
-    let res = match req.send().await {
-        Ok(res) => res,
+/// Has the issuing replica handle the request. `None` unless a real replica answered.
+async fn forward_token(s: &State, owner: &Owner, req: &Forwarded) -> Option<(StatusCode, Value)> {
+    let sealed = s.sealer.seal(FORWARDED, req, NO_EXPIRY);
+    let reply = match post_forwarded(s, owner, sealed.clone()).await {
+        Ok(reply) => reply,
         Err(err) => {
             tracing::warn!(peer = %owner.url, error = %err, "forwarding code to its replica failed");
-            return TokenError(
-                StatusCode::BAD_REQUEST,
-                "invalid_grant",
-                "code issued by another replica",
-            )
-            .into_response();
+            return None;
         }
     };
-    let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let body = res.bytes().await.unwrap_or_default();
-    let mut out = (status, body).into_response();
-    let h = out.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    out
+    let Some(reply) = s.sealer.open::<ForwardedReply>(&reply_purpose(&sealed), &reply) else {
+        tracing::warn!(peer = %owner.url, "no valid reply to a forwarded code: not a replica, or an older version");
+        return None;
+    };
+    Some((StatusCode::from_u16(reply.status).ok()?, reply.body))
+}
+
+async fn post_forwarded(s: &State, owner: &Owner, sealed: String) -> anyhow::Result<String> {
+    let url = format!("{}/token/forwarded", owner.url.trim_end_matches('/'));
+    let mut res = s.peer_http.post(url).body(sealed).send().await?;
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        anyhow::ensure!(body.len() + chunk.len() <= MAX_REPLY, "reply too large");
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(body)?)
+}
+
+/// The receiving end of [`forward_token`]. Answers itself, never forwards again.
+pub async fn forwarded_token(AxState(s): AxState<State>, sealed: String) -> Response {
+    let Some(req) = s.sealer.open::<Forwarded>(FORWARDED, &sealed) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let (status, body) = match grant(&s, req.auth.as_deref(), &req.form) {
+        Ok(body) => (StatusCode::OK, body),
+        Err(e) => (e.0, e.body()),
+    };
+    let reply = ForwardedReply {
+        status: status.as_u16(),
+        body,
+    };
+    s.sealer
+        .seal(&reply_purpose(&sealed), &reply, NO_EXPIRY)
+        .into_response()
 }
 
 fn authenticate_client<'a>(
     s: &'a State,
-    headers: &HeaderMap,
+    auth: Option<&str>,
     form: &HashMap<String, String>,
 ) -> Result<&'a ClientConfig, TokenError> {
     let bad = TokenError(
@@ -282,7 +332,7 @@ fn authenticate_client<'a>(
         "invalid_client",
         "client authentication failed",
     );
-    let (id, secret) = match headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()) {
+    let (id, secret) = match auth {
         Some(auth) => {
             let b64 = auth.strip_prefix("Basic ").ok_or(TokenError(
                 StatusCode::UNAUTHORIZED,
