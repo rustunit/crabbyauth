@@ -99,8 +99,9 @@ struct ForwardedReply {
 }
 
 const FORWARDED: &str = "forwarded-token";
-/// Seconds a forwarded request or its reply can be opened.
-const FORWARDED_TTL: u64 = 30;
+/// The code inside expires, and a reply only fits its request. An expiry here would
+/// only add failures when the replicas' clocks differ.
+const NO_EXPIRY: u64 = u64::MAX;
 const MAX_REPLY: usize = 256 * 1024;
 
 /// Ties a reply to its request, so an older reply can't be passed off as this one's.
@@ -277,7 +278,7 @@ fn foreign_code_owner(s: &State, form: &HashMap<String, String>) -> Option<Owner
 
 /// Has the issuing replica handle the request. `None` unless a real replica answered.
 async fn forward_token(s: &State, owner: &Owner, req: &Forwarded) -> Option<(StatusCode, Value)> {
-    let sealed = s.sealer.seal(FORWARDED, req, now() + FORWARDED_TTL);
+    let sealed = s.sealer.seal(FORWARDED, req, NO_EXPIRY);
     let reply = match post_forwarded(s, owner, sealed.clone()).await {
         Ok(reply) => reply,
         Err(err) => {
@@ -317,7 +318,7 @@ pub async fn forwarded_token(AxState(s): AxState<State>, sealed: String) -> Resp
         body,
     };
     s.sealer
-        .seal(&reply_purpose(&sealed), &reply, now() + FORWARDED_TTL)
+        .seal(&reply_purpose(&sealed), &reply, NO_EXPIRY)
         .into_response()
 }
 
