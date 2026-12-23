@@ -23,14 +23,18 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         .init();
     let config = Config::load(&path)?;
     let listen = config.listen;
+    let drain = match config.instance_url {
+        Some(_) => config.tokens.code_ttl + SIGTERM_DRAIN_MARGIN,
+        None => SIGTERM_DRAIN,
+    };
     let state = AppState::new(config).await?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
     tracing::info!(%listen, "crabbyauth listening");
     let (stopping, stopped) = tokio::sync::oneshot::channel();
-    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async {
-        shutdown_signal().await;
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+        shutdown_signal(drain).await;
         let _ = stopping.send(());
     });
     tokio::select! {
@@ -47,11 +51,14 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
 
 /// Keep serving this long after SIGTERM so load balancers drop the pod first.
 const SIGTERM_DRAIN: Duration = Duration::from_secs(5);
+/// With peers, outlive the codes issued here (only this process can redeem them), plus
+/// this long for load balancers to stop sending new sign-ins.
+const SIGTERM_DRAIN_MARGIN: Duration = Duration::from_secs(10);
 /// Then give open connections this long before exiting anyway.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Ctrl-C locally, SIGTERM from Kubernetes/Docker.
-async fn shutdown_signal() {
+async fn shutdown_signal(drain: Duration) {
     #[cfg(unix)]
     {
         let mut term =
@@ -59,12 +66,15 @@ async fn shutdown_signal() {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {
-                tracing::info!("SIGTERM; draining for {SIGTERM_DRAIN:?}");
-                tokio::time::sleep(SIGTERM_DRAIN).await;
+                tracing::info!("SIGTERM; draining for {drain:?}");
+                tokio::time::sleep(drain).await;
             }
         }
     }
     #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
+    {
+        let _ = drain;
+        let _ = tokio::signal::ctrl_c().await;
+    }
     tracing::info!("shutting down");
 }

@@ -8,7 +8,7 @@ session:
   ttl: 12h
 
 tokens:
-  code_ttl: 60s
+  code_ttl: 60s     # if raised, raise terminationGracePeriodSeconds too (code_ttl + 30s)
   access_ttl: 10m
   refresh_ttl: 7d   # absolute, counted from sign-in
 
