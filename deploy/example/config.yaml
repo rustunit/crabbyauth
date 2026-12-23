@@ -1,5 +1,6 @@
 issuer: https://id.example.com
 # This replica's address for the others (set per pod in deploy/base). Leave out for one replica.
+# When set, stopping takes up to code_ttl + 20s: give the pod a longer grace period than that.
 instance_url: { env: INSTANCE_URL }
 
 session:

@@ -21,7 +21,10 @@ use openidconnect::{
     reqwest,
 };
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 use url::Url;
 
 struct Fake {
@@ -400,6 +403,15 @@ async fn stopping_replica_still_redeems_its_codes() {
         .expect("replica starts");
 
     let code = kubectl_code(&addrs[0]).await;
+    let mut kept_open = TcpStream::connect(addrs[0].trim_start_matches("http://"))
+        .await
+        .unwrap();
+    let ping = b"GET /healthz HTTP/1.1\r\nhost: x\r\n\r\n";
+    kept_open.write_all(ping).await.unwrap();
+    let mut buf = [0; 1024];
+    let n = kept_open.read(&mut buf).await.unwrap();
+    assert!(!String::from_utf8_lossy(&buf[..n]).contains("connection: close"));
+
     let pid = child.id().unwrap().to_string();
     assert!(
         std::process::Command::new("kill")
@@ -413,6 +425,15 @@ async fn stopping_replica_still_redeems_its_codes() {
     assert!(child.try_wait().unwrap().is_none(), "exited with a code outstanding");
     let res = redeem(&addrs[1], &code).await;
     assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
+
+    // A connection from before SIGTERM gets one more answer, then closes.
+    kept_open.write_all(ping).await.unwrap();
+    let mut last = String::new();
+    tokio::time::timeout(Duration::from_secs(2), kept_open.read_to_string(&mut last))
+        .await
+        .expect("connection closes")
+        .unwrap();
+    assert!(last.starts_with("HTTP/1.1 200"), "{last}");
 }
 
 #[tokio::test]
