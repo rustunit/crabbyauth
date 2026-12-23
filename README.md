@@ -5,6 +5,7 @@ provider), and a config file says who gets in and which groups they're in.
 
 - **Stateless:** no database, no volumes, no Redis.
 - **Highly available:** run several replicas; any of them serves any request.
+- **Zero-downtime deployments:** rolling updates keep sessions and sign-ins in progress.
 - **No local users:** no passwords, no sign-up, no reset flows.
 - **One list for every app:** OIDC apps (Grafana, Gitea, Argo CD, kubectl) get a
   `groups` claim; everything else sits behind Traefik `forwardAuth`.
@@ -30,8 +31,9 @@ http://localhost:4400/. The Playwright test in [e2e/](e2e/) signs in through it.
 
 ## Why build another one?
 
-We wanted three things together: sign-in only through outside providers, groups
-from a config file, and no state to run. Nothing we found (December 2026) does all three:
+We wanted four things together: sign-in only through outside providers, groups
+from a config file, no state to run, and high availability with zero-downtime
+deployments. Nothing we found (December 2026) does all four:
 
 - **Authelia, Kanidm, Pocket ID:** no sign-in through Google.
 - **Authentik, Keycloak, Zitadel:** need Postgres; heavy.
@@ -46,6 +48,7 @@ from a config file, and no state to run. Nothing we found (December 2026) does a
 - Removing a user takes effect at their next token refresh (10 minutes by default).
 - Refresh tokens only for confidential clients; CLIs sign in again.
 - Sign-ins are logged to stdout, not stored.
+- If a replica crashes, sign-ins it had in progress must be retried; sessions survive.
 
 ## Status
 
