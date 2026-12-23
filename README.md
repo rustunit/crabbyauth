@@ -46,6 +46,13 @@ from a config file, and no state to run. Nothing we found (December 2026) does a
 - Removing a user takes effect at their next token refresh (10 minutes by default).
 - Refresh tokens only for confidential clients; CLIs sign in again.
 - Sign-ins are logged to stdout, not stored.
+- Hosts behind `forwardAuth` share one cookie (`cookie_domain`). It can't be used at
+  crabbyauth itself (no tokens, no services page), but every host under that domain,
+  gated or not, receives it and can set it: it could replay a user's cookie at the
+  gated hosts, or plant its own. Trust every host under `cookie_domain`, or give
+  crabbyauth and the gated apps a parent domain of their own.
+- Browsers treat sibling subdomains as the same site, so `SameSite` doesn't stop one
+  from sending requests to a gated app. Apps need their own CSRF protection.
 
 ## Status
 
