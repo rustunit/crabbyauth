@@ -1,6 +1,17 @@
-use std::{future::IntoFuture, path::PathBuf, time::Duration};
+use std::{
+    future::IntoFuture,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use anyhow::Context;
+use axum::{
+    extract::Request,
+    http::{HeaderValue, header},
+    middleware::{self, Next},
+    response::Response,
+};
 use crabbyauth::{AppState, config::Config, keys, router};
 
 const USAGE: &str = "usage: crabbyauth serve <config.yaml> | keygen | secret";
@@ -23,14 +34,23 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         .init();
     let config = Config::load(&path)?;
     let listen = config.listen;
+    let drain = match config.instance_url {
+        Some(_) => config.tokens.code_ttl + SIGTERM_DRAIN_MARGIN,
+        None => SIGTERM_DRAIN,
+    };
+    if config.instance_url.is_some() {
+        let grace = drain + SHUTDOWN_DEADLINE;
+        tracing::info!("stopping takes up to {grace:?}; the orchestrator's grace period must be longer");
+    }
     let state = AppState::new(config).await?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
     tracing::info!(%listen, "crabbyauth listening");
     let (stopping, stopped) = tokio::sync::oneshot::channel();
-    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async {
-        shutdown_signal().await;
+    let app = router(state).layer(middleware::from_fn(close_when_draining));
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown_signal(drain).await;
         let _ = stopping.send(());
     });
     tokio::select! {
@@ -47,11 +67,27 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
 
 /// Keep serving this long after SIGTERM so load balancers drop the pod first.
 const SIGTERM_DRAIN: Duration = Duration::from_secs(5);
+/// With peers, outlive the codes issued here (only this process can redeem them), plus
+/// this long for load balancers to stop sending new sign-ins.
+const SIGTERM_DRAIN_MARGIN: Duration = Duration::from_secs(10);
 /// Then give open connections this long before exiting anyway.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 
+static DRAINING: AtomicBool = AtomicBool::new(false);
+
+/// Moves kept-open proxy connections to a live replica, so this one stops issuing codes
+/// and answering forward-auth from an old config.
+async fn close_when_draining(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    if DRAINING.load(Ordering::Relaxed) {
+        res.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    res
+}
+
 /// Ctrl-C locally, SIGTERM from Kubernetes/Docker.
-async fn shutdown_signal() {
+async fn shutdown_signal(drain: Duration) {
     #[cfg(unix)]
     {
         let mut term =
@@ -59,12 +95,16 @@ async fn shutdown_signal() {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {
-                tracing::info!("SIGTERM; draining for {SIGTERM_DRAIN:?}");
-                tokio::time::sleep(SIGTERM_DRAIN).await;
+                DRAINING.store(true, Ordering::Relaxed);
+                tracing::info!("SIGTERM; draining for {drain:?}");
+                tokio::time::sleep(drain).await;
             }
         }
     }
     #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
+    {
+        let _ = drain;
+        let _ = tokio::signal::ctrl_c().await;
+    }
     tracing::info!("shutting down");
 }
