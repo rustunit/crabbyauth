@@ -2,7 +2,9 @@
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
 use axum::{
@@ -19,7 +21,10 @@ use openidconnect::{
     reqwest,
 };
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 use url::Url;
 
 struct Fake {
@@ -255,7 +260,16 @@ async fn replicas(upstream: &str, site: &str, n: usize) -> Vec<String> {
         .iter()
         .map(|l| format!("http://{}", l.local_addr().unwrap()))
         .collect();
-    let issuer = addrs[0].clone();
+    for (listener, path) in listeners.into_iter().zip(write_configs(upstream, site, &addrs)) {
+        let state = AppState::new(Config::load(&path).unwrap()).await.unwrap();
+        spawn(router(state), listener).await;
+    }
+    addrs
+}
+
+/// One config file per address, sharing keys.
+fn write_configs(upstream: &str, site: &str, addrs: &[String]) -> Vec<PathBuf> {
+    let issuer = &addrs[0];
     let dir = std::env::temp_dir().join(format!("crabbyauth-test-{}", keys::random_token()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("signing.pem"), keys::generate_signing_pem()).unwrap();
@@ -311,32 +325,24 @@ forward_auth:
     );
     // SAFETY: set once before any reader runs; tests in this file share the value.
     unsafe { std::env::set_var("TEST_GRAFANA_SECRET", "grafana-secret") };
-    for (i, (listener, addr)) in listeners.into_iter().zip(&addrs).enumerate() {
-        let own = if n > 1 {
-            format!("instance_url: {addr}\n")
-        } else {
-            String::new()
-        };
+    let mut paths = Vec::new();
+    for (i, addr) in addrs.iter().enumerate() {
+        let mut own = format!("listen: {}\n", addr.trim_start_matches("http://"));
+        if addrs.len() > 1 {
+            own += &format!("instance_url: {addr}\n");
+        }
         let path = dir.join(format!("config-{i}.yaml"));
         std::fs::write(&path, format!("{own}{yaml}")).unwrap();
-        let state = AppState::new(Config::load(&path).unwrap()).await.unwrap();
-        spawn(router(state), listener).await;
+        paths.push(path);
     }
-    addrs
+    paths
 }
 
-#[tokio::test]
-async fn codes_redeem_on_any_replica() {
-    let fake = fake_upstream().await;
-    let (site, site_auth) = fake_site().await;
-    let r = replicas(&fake.issuer, &site, 2).await;
-    site_auth.set(r[0].clone()).unwrap();
-    let (a, b) = (r[0].clone(), r[1].clone());
-
-    // Replica A issues the code...
+/// Signs in at `at` as kubectl; returns the code and its PKCE verifier.
+async fn kubectl_code(at: &str) -> (String, String) {
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let auth_url = format!(
-        "{a}/authorize?response_type=code&client_id=kubectl&redirect_uri=http%3A%2F%2Flocalhost%3A8000&scope=openid&code_challenge={}&code_challenge_method=S256",
+        "{at}/authorize?response_type=code&client_id=kubectl&redirect_uri=http%3A%2F%2Flocalhost%3A8000&scope=openid&code_challenge={}&code_challenge_method=S256",
         challenge.as_str()
     );
     let mut browser = Browser::new();
@@ -348,30 +354,105 @@ async fn codes_redeem_on_any_replica() {
         .unwrap()
         .1
         .to_string();
-    let redeem = async |at: &str| {
-        reqwest::Client::new()
-            .post(format!("{at}/token"))
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", &code),
-                ("redirect_uri", "http://localhost:8000"),
-                ("client_id", "kubectl"),
-                ("code_verifier", verifier.secret()),
-            ])
-            .send()
-            .await
-            .unwrap()
-    };
+    (code, verifier.secret().clone())
+}
+
+async fn redeem(at: &str, (code, verifier): &(String, String)) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{at}/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", "http://localhost:8000"),
+            ("client_id", "kubectl"),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn codes_redeem_on_any_replica() {
+    let fake = fake_upstream().await;
+    let (site, site_auth) = fake_site().await;
+    let r = replicas(&fake.issuer, &site, 2).await;
+    site_auth.set(r[0].clone()).unwrap();
+    let (a, b) = (r[0].clone(), r[1].clone());
+
+    // Replica A issues the code...
+    let code = kubectl_code(&a).await;
 
     // ...replica B passes it back to A, which redeems it once.
-    let first = redeem(&b).await;
+    let first = redeem(&b, &code).await;
     assert_eq!(first.status(), 200);
     assert!(first.text().await.unwrap().contains("id_token"));
     for at in [&a, &b] {
-        let again = redeem(at).await;
+        let again = redeem(at, &code).await;
         assert_eq!(again.status(), 400);
         assert!(again.text().await.unwrap().contains("already used"), "replay on {at}");
     }
+}
+
+/// A rolling update: the real binary gets SIGTERM while a code it issued is outstanding.
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_replica_still_redeems_its_codes() {
+    let fake = fake_upstream().await;
+    let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let new = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addrs = [&old, &new].map(|l| format!("http://{}", l.local_addr().unwrap()));
+    let paths = write_configs(&fake.issuer, "http://127.0.0.1:9", &addrs);
+    let state = AppState::new(Config::load(&paths[1]).unwrap()).await.unwrap();
+    spawn(router(state), new).await;
+    drop(old); // free the port for the child process
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_crabbyauth"))
+        .arg("serve")
+        .arg(&paths[0])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let up = async {
+        while reqwest::get(format!("{}/healthz", addrs[0])).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), up)
+        .await
+        .expect("replica starts");
+
+    let code = kubectl_code(&addrs[0]).await;
+    let mut kept_open = TcpStream::connect(addrs[0].trim_start_matches("http://"))
+        .await
+        .unwrap();
+    let ping = b"GET /healthz HTTP/1.1\r\nhost: x\r\n\r\n";
+    kept_open.write_all(ping).await.unwrap();
+    let mut buf = [0; 1024];
+    let n = kept_open.read(&mut buf).await.unwrap();
+    assert!(!String::from_utf8_lossy(&buf[..n]).contains("connection: close"));
+
+    let pid = child.id().unwrap().to_string();
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Longer than the drain of a replica without peers.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(child.try_wait().unwrap().is_none(), "exited with a code outstanding");
+    let res = redeem(&addrs[1], &code).await;
+    assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
+
+    // A connection from before SIGTERM gets one more answer, then closes.
+    kept_open.write_all(ping).await.unwrap();
+    let mut last = String::new();
+    tokio::time::timeout(Duration::from_secs(2), kept_open.read_to_string(&mut last))
+        .await
+        .expect("connection closes")
+        .unwrap();
+    assert!(last.starts_with("HTTP/1.1 200"), "{last}");
 }
 
 #[tokio::test]
